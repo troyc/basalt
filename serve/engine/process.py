@@ -52,6 +52,7 @@ import threading
 import time
 from pathlib import Path
 
+from serve.api.cache_prefix import PINS_KEY, pins_key
 from serve.api.grammar import GPROMPT_KEY, REQUEST_KEY as GRAMMAR_KEY, engine_key as grammar_key, gprompt_key
 from serve.api.logit_bias import REQUEST_KEY as BIAS_KEY, engine_key as bias_key
 from serve.api.logprobs import REQUEST_KEY as LOGPROBS_KEY, engine_key as logprobs_key, parse_line as logprob_line, \
@@ -198,6 +199,7 @@ FATAL_PREFIXES = ("ERR verify: timed out at layer ", "ERR verify batch: timed ou
                   "ERR verify: an earlier window never finished", "ERR verify batch: an earlier window never finished")
 # Engine ERR texts that are the request's fault (a 400); any other ERR of a request is an engine failure (a 500).
 REQUEST_ERRS = ("prompt (", "bad request:", "sampling ", "logit_bias:", "grammar:", "ppl:",
+                "cache_prefix ",
                 "a token id is outside the vocabulary", "this engine was started without --vision",
                 "the prompt cannot end in an image")
 
@@ -1040,7 +1042,7 @@ class ProcessEngine:
         reply = sampling.get(REPLY_KEY)
         rk = f" reply={int(reply)}" if _number(reply) and int(reply) > 0 else ""   # the ids past it are the reply so far
         return keys + ProcessEngine.projection_key(sampling) + bias_key(sampling.get(BIAS_KEY)) \
-            + gram + gp + rk + logprobs_key(sampling.get(LOGPROBS_KEY))
+            + gram + gp + rk + logprobs_key(sampling.get(LOGPROBS_KEY)) + pins_key(sampling.get(PINS_KEY))
 
     @staticmethod
     def projection_key(sampling: dict) -> str:
@@ -1423,7 +1425,8 @@ class ProcessEngine:
         self.progress = None
         self._reset_read()
         self._reset_windows()
-        handle, n = self._hold_prompt(ids, embeddings)
+        id_pins = (sampling or {}).get(PINS_KEY)
+        handle, n = self._hold_prompt(ids, embeddings, pins=id_pins) if id_pins else self._hold_prompt(ids, embeddings)
         held = {"handle": handle, "gen": self.gen}      # the prompt on this engine process (a restart loses it)
         try:
             if isinstance(ids, PromptText):     # counted: an over-long prompt is refused here, before the stream starts
@@ -1446,18 +1449,26 @@ class ProcessEngine:
         left = int(max_new)
         extra: list[int] = []         # the tokens an earlier run of this request generated: the held prompt, then these
         meet, epoch = [], []          # per slot: the tokens of the prompt it covers, and the slot's epoch when it said so
+        pin_match = 0                 # longest prefix pin matching this prompt (from PMATCH)
         handle = held["handle"]
 
         def attach(match: bool = True) -> None:       # the control lines are held: the prompt on this engine, and what its slots cover of it
-            nonlocal handle, meet, epoch
+            nonlocal handle, meet, epoch, pin_match
             if held["gen"] != self.gen:             # the engine restarted while this request waited: hold it again
-                handle, _ = self._hold_prompt(ids, embeddings)
+                id_pins = (sampling or {}).get(PINS_KEY)
+                handle, _ = self._hold_prompt(ids, embeddings, pins=id_pins) if id_pins else self._hold_prompt(ids, embeddings)
                 held.update(handle=handle, gen=self.gen)
-                meet, epoch = [], []
+                meet, epoch, pin_match = [], [], 0
             if match and (not meet or epoch != self.slot_epoch):
                 snap = list(self.slot_epoch)
                 meet = self._meet(handle, self.gen)
+                pin_match = getattr(self, "_last_pin_match", 0)
                 epoch = snap
+
+        def pick(cur_meets: list[int]) -> int | None:
+            if pin_match > 0:
+                return self.pick_slot(cur_meets, size(), session, pin_session, pin_match=pin_match)
+            return self.pick_slot(cur_meets, size(), session, pin_session)
 
         def gen_keys() -> str:      # a run that continues after tokens were generated tells the grammar where the prompt ends
             return keys + (f" gprompt={n}" if out and " grammar=" in keys and " gprompt=" not in keys else "")
@@ -1509,7 +1520,7 @@ class ProcessEngine:
                     alone = not any(self.slot_busy) and self.waiting == 0 and (any_slot or not self.info.get("slot0_solo")) \
                         and not self.info.get("continuous")
                     if alone and left > 1 and any_slot:
-                        solo_slot = self.pick_slot(meets(), size(), session, pin_session)   # the slot holding the longest start, else a free one
+                        solo_slot = pick(meets())   # the slot holding the longest start, else a free one
                         if solo_slot is None:
                             alone = False
                         else:
@@ -1543,7 +1554,7 @@ class ProcessEngine:
                                     self._shorter_waiting(size(), 2 if solo_slot is None else 1)):
                                 if solo_slot is None:
                                     with self.slot_cv:      # slot the partial read will wait in
-                                        reserved = self.pick_slot(meets(), size(), session, pin_session)
+                                        reserved = pick(meets())
                                         if reserved is not None:
                                             self.slot_busy[reserved] = True
                                             self.claim_slot(reserved, session)
@@ -1599,7 +1610,7 @@ class ProcessEngine:
                                         self.admission.leave(ticket)
                                         ticket = None
                                     cur_meets = meets()
-                                    slot = self.pick_slot(cur_meets, size(), session, pin_session)
+                                    slot = pick(cur_meets)
                                     if (ticket is not None and slot is not None
                                             and self.admission.may_go(ticket)):
                                         self.slot_busy[slot] = True
@@ -1716,7 +1727,8 @@ class ProcessEngine:
                                 # the engine holds a bounded number of prompts and newer requests' may have pushed this
                                 # one out while it waited: it is held again before the request asks again
                                 self._send(f"PFREE {handle}")
-                                handle, _ = self._hold_prompt(ids, embeddings)
+                                id_pins = (sampling or {}).get(PINS_KEY)
+                                handle, _ = self._hold_prompt(ids, embeddings, pins=id_pins) if id_pins else self._hold_prompt(ids, embeddings)
                                 held["handle"] = handle
                             continue
                         self._note_first_reused(first, last0)
@@ -1874,7 +1886,7 @@ class ProcessEngine:
         self._hold(slot, run_size + len(gen) - 1 if gen else 0)
         self.slot_used[slot] = time.time()
 
-    def _hold_prompt(self, ids, embeddings):
+    def _hold_prompt(self, ids, embeddings, pins=None):
         """Hand the engine the prompt once: its text to tokenize, or its ids (a picture's request, a continued one).
         The engine answers at once, whatever it is doing. Returns (handle, tokens)."""
         with self.prompt_lock:                  # the answers come in the order the prompts were sent
@@ -1885,7 +1897,7 @@ class ProcessEngine:
                         body = ids.text
                         self.proc.stdin.write(f"PROMPT {len(body.encode('utf-8'))}{ids.header_words()}\n{body}")
                     else:
-                        self.proc.stdin.write("PROMPTI" + (" img" if embeddings else "") + " " +
+                        self.proc.stdin.write("PROMPTI" + (" img" if embeddings else "") + pins_key(pins) + " " +
                                               ",".join(str(int(t)) for t in ids) + "\n")
                     self.proc.stdin.flush()
             except (OSError, AttributeError):
@@ -1922,14 +1934,20 @@ class ProcessEngine:
         if line.startswith("ERR"):
             raise request_err(line[4:].strip())
         meet = [0] * self.batch
+        pin_match = 0
         try:
-            for b, w in enumerate(line.split()[2:self.batch + 2]):
+            words = line.split()[2:]
+            for b, w in enumerate(words[:self.batch]):
                 match, held = (int(v) for v in w.split(":"))
                 meet[b] = match
                 if not self.slot_busy[b]:
                     self.slot_held[b] = held
+            for w in words[self.batch:]:
+                if w.startswith("pin="):
+                    pin_match = int(w[4:])
         except ValueError:
             raise EngineError(f"the engine's reply to a prompt was not understood: {line}") from None
+        self._last_pin_match = pin_match
         return meet
 
     def queue_depth(self) -> int:
@@ -1937,7 +1955,8 @@ class ProcessEngine:
         with self.slot_cv:
             return self.waiting + len(self.admission)
 
-    def pick_slot(self, meet: list[int], size: int, session: str | None = None, pin_session: bool = False) -> int | None:
+    def pick_slot(self, meet: list[int], size: int, session: str | None = None, pin_session: bool = False,
+                  pin_match: int = 0) -> int | None:
         """A free slot for a prompt of `size` tokens (caller holds slot_cv; `meet`: the tokens of it each slot's idle
         conversation covers, as the engine matched them): one of this session's own slots whose conversation this
         prompt continues first (the longest held prefix - a conversation stays where its K/V sits), then an unowned
@@ -1964,9 +1983,9 @@ class ProcessEngine:
         def shared_head(b):
             # a start the prompt shares with a slot's idle conversation without continuing all of it (a system prompt
             # both start with: the engine counts it up to the slot's checkpoint at its end); worth that conversation's
-            # last turn only when it saves a long read, else an empty slot keeps its K/V
+            # last turn only when it saves a long read beyond what a pinned prefix already gives an empty slot
             m = meet[b]
-            return m if SHARED_HEAD_MIN <= m < size else 0
+            return m if m > pin_match and SHARED_HEAD_MIN <= m < size else 0
 
         def best(pool: list[int]) -> int:
             top = max(pool, key=held_prefix)
@@ -2014,7 +2033,10 @@ class ProcessEngine:
             raise EngineDied("the engine is unavailable; this request was not sent")
         text = ids if isinstance(ids, PromptText) else None
         if text is not None and (embeddings or not self.info.get("text_prompt")):
+            resolved_pins = text.resolved_pins() if (text.pin_chars or text.pin_tokens) else []
             ids, max_new = text.resolve(int(max_new), self.max_context)    # this engine takes ids
+            if resolved_pins:
+                sampling = {**(sampling or {}), PINS_KEY: resolved_pins}
             text = None
         if getattr(self, "batch", 0):
             yield from self.generate_batched(ids, max_new, sampling, cancel, embeddings, session, stop_soon,
