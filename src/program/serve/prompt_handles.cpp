@@ -48,10 +48,28 @@ uint64_t Runtime::hold_prompt(HeldPrompt&& p) {
 void Runtime::take_prompt_ids(const std::string& cmd) {
     HeldPrompt p;
     const char* at = cmd.c_str() + 7;
-    while (*at == ' ') ++at;
-    if (std::strncmp(at, "img", 3) == 0) {
-        p.media = true;
-        at += 3;
+    for (;;) {
+        while (*at == ' ') ++at;
+        if (std::strncmp(at, "img", 3) == 0 && (at[3] == ' ' || at[3] == '\0')) {
+            p.media = true;
+            at += 3;
+            continue;
+        }
+        if (std::strncmp(at, "pin=", 4) == 0) {
+            at += 4;
+            const char* end = at;
+            while (*end != '\0' && *end != ' ') ++end;
+            std::string pin_str(at, (size_t) (end - at));
+            std::string pe;
+            if (!cli::parse_i64_list(pin_str.c_str(), p.pins, pe)) {
+                std::printf("PROMPT ERR bad pin list: %s\n", pe.c_str());
+                std::fflush(stdout);
+                return;
+            }
+            at = end;
+            continue;
+        }
+        break;
     }
     std::vector<int64_t> v;
     std::string pe;
@@ -59,6 +77,14 @@ void Runtime::take_prompt_ids(const std::string& cmd) {
         std::printf("PROMPT ERR bad request: %s\n", pe.c_str());
         std::fflush(stdout);
         return;
+    }
+    for (int64_t t : p.pins) {
+        if (t < 1 || t >= (int64_t) v.size()) {
+            std::printf("PROMPT ERR pin_past_end token=%lld prompt=%zu: cache_prefix tokens (%lld) must be less than prompt length (%zu)\n",
+                        (long long) t, v.size(), (long long) t, v.size());
+            std::fflush(stdout);
+            return;
+        }
     }
     p.ids.assign(v.begin(), v.end());
     const size_t n = p.ids.size();
@@ -88,6 +114,11 @@ void Runtime::prompt_command(const std::string& cmd) {
     std::string reply = "PMATCH " + std::to_string((unsigned long long) handle);
     for (const SlotMeet& m : slot_meets(p.ids, p.media))
         reply += " " + std::to_string((long long) m.match) + ":" + std::to_string((long long) m.held);
+    if (!p.media && pins.enabled()) {
+        const std::vector<ImgKey> no_imgs;
+        const int64_t pm = pins.best(p.ids, no_imgs, cvec_cached).tokens;
+        if (pm > 0) reply += " pin=" + std::to_string((long long) pm);
+    }
     std::printf("%s\n", reply.c_str());
     std::fflush(stdout);
 }

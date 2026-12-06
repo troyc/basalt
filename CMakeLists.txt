@@ -991,6 +991,7 @@ if(BUILD_TESTING)
   add_executable(core_header_tests
     tests/core/core_header_suite_main.cpp
     tests/core/conversation_cache_test.cpp
+    tests/core/prefix_pin_cache_test.cpp
     tests/core/resident_pack_room_test.cpp)
   target_include_directories(core_header_tests PRIVATE include)
   basalt_cpu_test(NAME core_header_tests COMMAND core_header_tests)

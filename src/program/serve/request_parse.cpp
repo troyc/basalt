@@ -59,6 +59,9 @@ Flow Request::parse() {
     req_score_top = 20;
     req_logprobs = -1;   // logprobs=K (0..20): each sent pick's log probability and the row's K likeliest tokens
     req_clip = 0;   // clip=1 (GENT): max_new is a cap, cut to the room the context leaves after the prompt
+    req_pins.clear();
+    pin_stops.clear();
+    std::string req_pin_text;
     if (endp != nullptr) {   // GENI takes the same keys (image requests were always greedy); its
                              // embedding file path is the first token without an =
         for (;;) {
@@ -102,6 +105,7 @@ Flow Request::parse() {
             else if (key == "ppl_t") req_ppl_t = std::atoi(tok.c_str() + eq + 1);
             else if (key == "score") req_score = std::atoll(tok.c_str() + eq + 1);
             else if (key == "score_top") req_score_top = std::atoi(tok.c_str() + eq + 1);
+            else if (key == "pin") req_pin_text = tok.substr(eq + 1);
             // unknown keys are skipped: the ids start at the first token without '='
         }
     }
@@ -194,6 +198,8 @@ Flow Request::parse() {
                 // what follows the held prompt is the reply so far, unless reply=N says it began earlier (the held
                 // prompt of a pass after a thinking budget holds the reply before the pass)
                 if (!more.empty() && req_reply < 0) req_reply = (int64_t) it->second.ids.size();
+                if (!it->second.pins.empty())
+                    req_pins.insert(req_pins.end(), it->second.pins.begin(), it->second.pins.end());
                 ids.insert(ids.end(), more.begin(), more.end());
             }
         } else {
@@ -206,6 +212,26 @@ Flow Request::parse() {
         return Flow::next;
     }
     n = (int64_t) ids.size();
+    if (!req_pin_text.empty()) {
+        std::vector<int64_t> parsed_pins;
+        std::string pin_err;
+        if (!cli::parse_i64_list(req_pin_text.c_str(), parsed_pins, pin_err)) {
+            std::printf("ERR bad pin list: %s\n", pin_err.c_str());
+            return Flow::next;
+        }
+        req_pins.insert(req_pins.end(), parsed_pins.begin(), parsed_pins.end());
+    }
+    if (!req_pins.empty()) {
+        std::sort(req_pins.begin(), req_pins.end());
+        req_pins.erase(std::unique(req_pins.begin(), req_pins.end()), req_pins.end());
+        for (int64_t t : req_pins) {
+            if (t < 1 || t >= n) {
+                std::printf("ERR pin_past_end token=%lld prompt=%lld: cache_prefix tokens (%lld) must be less than prompt length (%lld)\n",
+                            (long long) t, (long long) n, (long long) t, (long long) n);
+                return Flow::next;
+            }
+        }
+    }
 
     if (!req_grammar_text.empty() && runtime_.grammar_vocab) {
         std::string gerr;

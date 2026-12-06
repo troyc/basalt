@@ -68,6 +68,7 @@ public:
             slot_sampling.resize((size_t) o.batch);
         }
         conversations.emplace((size_t) o.conversation_cache_mib << 20, (size_t) o.conversation_cache_slots);
+        pins = basalt::core::PrefixPinCache((size_t) o.resolved_prompt_cache_pins());
         if (o.conversation_cache_disk_mib > 0) {
             const auto t0 = Clock::now();
             std::string text = "basalt conversation state " + model_.desc().arch + " vision_in_engine " + (o.vision_in_engine ? "1" : "0");
@@ -195,6 +196,7 @@ public:
                 if (!sl.active) sl.cached = false;
             (void) conversations->take_reuse(&session());
             while (conversations->size() > 0) (void) conversations->take(0);
+            (void) pins.clear();
         }
     }
     // VRAM <mib>: the session leaves that much free from now on; VRAM alone: the start's reserve.  One reply line.
@@ -1196,6 +1198,97 @@ private:
         }
         return Flow::proceed;
     }
+    Flow restore_pin() override {
+        const basalt::core::PinnedPrefix& pin = rt_.pins.get(pin_hit.index);
+        const int64_t positions = (int64_t) pin.state.ids.size();
+        const bool sized = pin.state.state_a.size() == rt_.running_bytes_at(positions);
+        basalt::model::Result r = sized ? rt_.session().restore_cells(pin.kv, positions)
+                                        : basalt::model::Result{basalt::model::Status::Error, "its running state has another size"};
+        if (r.ok()) r = rt_.restore_running_from(pin.state.state_a, positions);
+        if (r.ok()) r = rt_.session().set_history(pin.state.ids.data(), positions);
+        if (!r.ok()) {
+            basalt::log::warn("basalt serve", "prefix pin: restoring %lld tokens failed (%s); reading the prompt from the start",
+                              (long long) positions, r.message.c_str());
+            runtime_.live.clear();
+            runtime_.live_imgs.clear();
+            runtime_.checks.clear();
+            resume = 0;
+            from_live = false;
+            from_pin = false;
+            return Flow::proceed;
+        }
+        runtime_.live = pin.state.ids;
+        runtime_.live_imgs = pin.state.imgs;
+        runtime_.checks.clear();
+        ConvCheckpoint ck = pin.state;
+        ck.source = ConvCheckpoint::kRoot;
+        ck.used = ++runtime_.check_clock;
+        runtime_.checks.push_back(std::move(ck));
+        runtime_.cvec_cached = pin.cvec;
+        resume = positions;
+        from_live = true;
+        const double restore_ms = std::chrono::duration<double, std::milli>(Clock::now() - restore_t0).count();
+        basalt::log::info("basalt serve", "prefix pin: restored %lld tokens in %.1f ms (pins=%zu/%zu)",
+                          (long long) positions, restore_ms, rt_.pins.size(), rt_.pins.capacity());
+        return Flow::proceed;
+    }
+    bool ensure_pin_checkpoint(int64_t pos) override {
+        if (pos <= 0 || !rt_.pins.enabled() || rt_.session().running_bytes() == 0) return true;
+        const std::vector<int32_t> prefix_ids(ids32.begin(), ids32.begin() + pos);
+        const std::vector<ImgKey> prefix_imgs = runtime_.imgs_below(runtime_.req_imgs, pos);
+        if (rt_.pins.touch(prefix_ids, prefix_imgs, runtime_.cvec_cached)) return true;
+        for (const ConvCheckpoint& c : runtime_.checks)
+            if ((int64_t) c.ids.size() == pos && c.imgs == prefix_imgs) return true;
+        return rt_.checkpoint_at(pos, ConvCheckpoint::kRoot, ids);
+    }
+    void capture_pins(const std::vector<int64_t>& positions) override {
+        if (!rt_.pins.enabled() || rt_.session().running_bytes() == 0) return;
+        rt_.ckd_finish();
+        const uint64_t floor = std::max<uint64_t>(basalt::platform::ram_reserve(),
+                                                  runtime_.disk.enabled() ? runtime_.disk_floor : 0);
+        for (int64_t pos : positions) {
+            if (pos <= 0 || pos >= n) continue;
+            const std::vector<int32_t> prefix_ids(ids32.begin(), ids32.begin() + pos);
+            const std::vector<ImgKey> prefix_imgs = runtime_.imgs_below(runtime_.req_imgs, pos);
+            if (rt_.pins.touch(prefix_ids, prefix_imgs, runtime_.cvec_cached)) continue;
+            const ConvCheckpoint* src = nullptr;
+            if (auto it = saved_pin_ckpts_.find(pos); it != saved_pin_ckpts_.end()) src = &it->second;
+            if (src == nullptr) {
+                for (const ConvCheckpoint& c : runtime_.checks)
+                    if ((int64_t) c.ids.size() == pos && c.imgs == prefix_imgs) { src = &c; break; }
+            }
+            if (src == nullptr) {
+                basalt::log::warn("basalt serve", "prefix pin: no checkpoint at token %lld (resumed past it); skipped", (long long) pos);
+                continue;
+            }
+            const size_t estimate = src->bytes() + rt_.session().cells_bytes(pos);
+            if (floor > 0 && !rt_.capture_admit_shedding(estimate, floor)) {
+                rt_.pins.evict_until_fits([&] {
+                    return basalt::core::conversation_memory_admit(basalt::core::conversation_available_memory(), estimate, floor);
+                });
+                if (!basalt::core::conversation_memory_admit(basalt::core::conversation_available_memory(), estimate, floor)) {
+                    basalt::log::warn("basalt serve", "prefix pin: skipped %lld tokens (%zu MiB do not fit above the %llu MiB RAM floor)",
+                                      (long long) pos, estimate >> 20, (unsigned long long) (floor >> 20));
+                    continue;
+                }
+            }
+            basalt::core::PinnedPrefix pin;
+            pin.state = *src;
+            pin.state.source = ConvCheckpoint::kRoot;
+            pin.cvec = runtime_.cvec_cached;
+            const basalt::model::Result r = rt_.session().save_cells(pin.kv, pos);
+            if (!r.ok()) {
+                basalt::log::warn("basalt serve", "prefix pin: saving cells for %lld tokens failed (%s); skipped",
+                                  (long long) pos, r.message.c_str());
+                continue;
+            }
+            const size_t bytes = pin.bytes();
+            rt_.pins.put(std::move(pin));
+            basalt::log::info("basalt serve", "prefix pin: saved %lld tokens (%.1f MiB; pins=%zu/%zu)",
+                              (long long) pos, (double) bytes / 1048576.0, rt_.pins.size(), rt_.pins.capacity());
+        }
+        saved_pin_ckpts_.clear();
+    }
     void adopt_checkpoints() override { runtime_.checks = std::move(incoming->checkpoints); }
     bool slot_leave() override { rt_.set_active(0); return true; }
     void slot_set_sampling(int slot) override { rt_.set_slot_sampling(slot, req_sp); }
@@ -1238,6 +1331,7 @@ private:
     bool refused_ = false;   // the last window was refused (Status::Refused): the request ends, the engine serves on
     size_t next_block_ = 0;
     double live_ms_ = -1e9;
+    std::map<int64_t, ConvCheckpoint> saved_pin_ckpts_;
 };
 
 Flow SessionRuntime::run_request() {
@@ -1498,7 +1592,7 @@ Flow SessionRequest::read_to(int64_t to) {
     if (at == read_from)
         for (next_block_ = 0; next_block_ < blocks_.size() && blocks_[next_block_].at < at;) ++next_block_;
     const int fw = rt_.session().prompt_fold_window();
-    if (fw > 1 && to == n - 1 && to > at && to - at <= kWindowReadMax && next_block_ >= blocks_.size() && ppl == nullptr) {
+    if (fw > 1 && to == n - 1 && to > at && to - at <= kWindowReadMax && next_block_ >= blocks_.size() && ppl == nullptr && !is_pin_stop(to)) {
         // the slot reads it in the batch windows, its turn checkpoint after them; slot 0 too, being the solo session
         if (batch_first || (runtime_.slot0_solo() && runtime_.admit_slot == 0)) {
             batch_first = true;
@@ -1654,9 +1748,15 @@ Flow SessionRequest::read_to(int64_t to) {
         if (image && at < to && can_yield && n - 1 - at > kWindowReadMax && yield_requested()) return park_prompt(0);
     }
     if (part_checkpoint(to) &&
-        !rt_.checkpoint_at(to, to == root_at ? ConvCheckpoint::kRoot : ConvCheckpoint::kTurnEnd, ids)) {
+        !rt_.checkpoint_at(to, to == root_at || is_pin_stop(to) ? ConvCheckpoint::kRoot : ConvCheckpoint::kTurnEnd, ids)) {
         std::printf("ERR saving a conversation checkpoint failed: %s\n", runtime_.err.c_str());
         return Flow::error;
+    }
+    if (is_pin_stop(to) && rt_.pins.enabled() &&
+        pin_stops.size() + 3 > (size_t) std::max(0, runtime_.o.prompt_cache)) {
+        rt_.ckd_finish();
+        for (const ConvCheckpoint& c : runtime_.checks)
+            if ((int64_t) c.ids.size() == to) { saved_pin_ckpts_[to] = c; break; }
     }
     if (after_image && can_yield && n - 1 - at > kWindowReadMax && !runtime_.halted() && yield_requested()) return park_prompt(0);
     return Flow::proceed;

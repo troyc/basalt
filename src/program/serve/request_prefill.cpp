@@ -79,20 +79,60 @@ Flow Request::read_prompt() {
         // at a picture's edge
         if (end > std::max(resume, root_at) && end < last) media_at = end;
     }
+    // Explicit cache_prefix boundaries requested by the client (skip any that would split an image/video block).
+    pin_stops.clear();
+    if (runtime_.o.prompt_cache > 0 && !req_pins.empty()) {
+        auto is_pad = [&](int64_t id) { return id == runtime_.o.image_pad_id || (runtime_.o.video_pad_id >= 0 && id == runtime_.o.video_pad_id); };
+        for (int64_t p : req_pins) {
+            if (p <= 0 || p >= n) continue;
+            bool inside_media = false;
+            for (const ImgKey& im : runtime_.req_imgs) {
+                int64_t end = im.start;
+                while (end < n && is_pad(ids[(size_t) end])) ++end;
+                if (p > im.start && p < end) {
+                    inside_media = true;
+                    break;
+                }
+            }
+            if (inside_media) {
+                basalt::log::warn("basalt serve", "cache_prefix boundary at token %lld falls inside a media block; skipped", (long long) p);
+                continue;
+            }
+            pin_stops.push_back(p);
+        }
+        std::sort(pin_stops.begin(), pin_stops.end());
+        pin_stops.erase(std::unique(pin_stops.begin(), pin_stops.end()), pin_stops.end());
+    }
     limit_parts();
     at = read_from;
+    // If a requested pin sits right at `read_from` (resumed from live state without a checkpoint there yet),
+    // snapshot its running state before prefill advances past `read_from`.
+    if (read_from > 0 && is_pin_stop(read_from) && !ensure_pin_checkpoint(read_from)) {
+        std::printf("ERR saving a conversation checkpoint failed: %s\n", runtime_.err.c_str());
+        return Flow::error;
+    }
     // the last window of the last windowed part carries the last prompt token too: the first generated
     // token is sampled from it, and the draft layer takes its rows like any accepted window
     fold_p0 = n - 1;
     defer_read = -1;
     prompt_parts_begin();
-    for (const int64_t to : {root_at, media_at, turn_at, n - 1}) {
+    std::vector<int64_t> stops;
+    stops.reserve(4 + pin_stops.size());
+    for (const int64_t to : {root_at, media_at, turn_at})
+        if (to > at && to <= n - 1) stops.push_back(to);
+    for (const int64_t to : pin_stops)
+        if (to > at && to <= n - 1) stops.push_back(to);
+    stops.push_back(n - 1);
+    std::sort(stops.begin(), stops.end());
+    stops.erase(std::unique(stops.begin(), stops.end()), stops.end());
+    for (const int64_t to : stops) {
         if (to <= at) continue;
         const Flow flow = read_to(to);
         if (flow == Flow::quit) break;   // stopped while reading: the rest of the request runs, and ends as cancelled
         if (flow != Flow::proceed) return flow;
     }
     if (const Flow flow = prompt_end(); flow != Flow::proceed) return flow;
+    if (!cancelled && !pin_stops.empty()) capture_pins(pin_stops);
     prompt_ms = std::chrono::duration<double, std::milli>(Clock::now() - r0).count();
     std::printf("REUSED %lld\n", (long long) resume);   // the prompt is read; the first window comes next
     std::fflush(stdout);

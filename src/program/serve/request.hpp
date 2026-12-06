@@ -57,6 +57,11 @@ protected:
     int req_score_top{};
     int req_clip{};
     int req_logprobs{};   // logprobs=K: a P line ahead of every sent pick, with the K likeliest tokens (-1: off)
+    std::vector<int64_t> req_pins{};   // pin=t1,t2,...: explicit prefix boundaries to pin
+    std::vector<int64_t> pin_stops{};  // validated explicit pin boundaries for this request (in (0, n))
+    bool is_pin_stop(int64_t to) const {
+        return std::binary_search(pin_stops.begin(), pin_stops.end(), to);
+    }
     std::vector<float> req_bias{};
     std::string emb_path{};
     std::vector<int64_t> ids{};
@@ -100,6 +105,8 @@ protected:
     bool in_live{};
     basalt::core::ConversationStore::Match on_disk{};
     bool from_disk{};
+    basalt::core::PrefixPinCache::Match pin_hit{};
+    bool from_pin{};
     Clock::time_point restore_t0{};
     int64_t read_from{};
 
@@ -134,8 +141,8 @@ protected:
     int64_t turn_at{};
     int64_t root_at{};
     int64_t media_at{};
-    /// Whether the read stops at `to` with a conversation checkpoint: the root, the end of the last picture, the turn.
-    bool part_checkpoint(int64_t to) const { return to == turn_at || to == root_at || to == media_at; }
+    /// Whether the read stops at `to` with a conversation checkpoint: the root, the end of the last picture, the turn, or a pin.
+    bool part_checkpoint(int64_t to) const { return to == turn_at || to == root_at || to == media_at || is_pin_stop(to); }
     int64_t at{};
     int64_t fold_p0{};
     /// A batch admission's short prompt part that its slot reads in the batch windows (BSlot::pend): its first position,
@@ -184,6 +191,10 @@ protected:
     virtual void prompt_parts_begin() {}
     virtual Flow read_to(int64_t to) = 0;
     virtual Flow prompt_end() { return Flow::proceed; }
+    /// Ensures a running-state checkpoint exists at `pos` (when `pos == read_from` and a requested pin sits there).
+    virtual bool ensure_pin_checkpoint(int64_t pos) { (void) pos; return true; }
+    /// Saves host-RAM prefix pins (KV + running state) for each position in `positions` after prompt_end().
+    virtual void capture_pins(const std::vector<int64_t>& positions) { (void) positions; }
     /// A template whose turn token opens the user's turn: the turn's checkpoint sits before the prompt's last token.
     virtual bool turn_checkpoint_at_last_token() const { return false; }
     // ---- restoring a conversation: what it does to the model's sessions.  Per request.
@@ -200,6 +211,7 @@ protected:
     virtual void validate_incoming() {}
     virtual Flow make_room() { return Flow::proceed; }
     virtual Flow restore_image() { return Flow::proceed; }
+    virtual Flow restore_pin() { return Flow::proceed; }
     virtual void adopt_checkpoints() {}
     virtual void retain_image() {}
     virtual bool session_reset() { return true; }
