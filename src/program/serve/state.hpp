@@ -11,6 +11,7 @@
 #include "basalt/core/conversation_prefault.hpp"
 #include "basalt/core/conversation_memory.hpp"
 #include "basalt/core/conversation_store.hpp"
+#include "basalt/core/prefix_pin_cache.hpp"
 #include "basalt/core/device.hpp"
 #include "basalt/core/diag.hpp"
 #include "basalt/core/logit_bias.hpp"
@@ -309,6 +310,7 @@ public:
     uint64_t check_clock{};
     bool cvec_cached = true;
     std::optional<basalt::core::ConversationCache> conversations;
+    basalt::core::PrefixPinCache pins{0};
     // Only the serve thread handles the live model and the recycle pool. The worker publishes storage in its job.
     std::shared_ptr<basalt::core::ConversationPrefault> park_prefault_;
     std::atomic<std::shared_ptr<basalt::core::ConversationPrefault>> park_prefault_job_;
@@ -366,11 +368,12 @@ public:
     // <n>` at once, even while a request runs; `PMATCH <handle>` then says what each idle slot holds of it.  Guarded by gent_mu.
     struct HeldPrompt {
         std::vector<int32_t> ids;
-        bool media = false;        ///< its pictures are placed by the request that reads it: a held conversation meets it only as an exact prefix
-        bool cvec = true;          ///< control vector setting requested for this prompt
-        std::string emb_path;      ///< embeddings file or SVM1 manifest, resolved on the command thread in PMATCH
-        std::vector<ImgKey> imgs;  ///< image/video keys resolved from the embeddings file when `has_imgs` is true
-        bool has_imgs = false;     ///< true when `imgs` carries the prompt's exact image/video identities
+        bool media = false;          ///< its pictures are placed by the request that reads it: a held conversation meets it only as an exact prefix
+        bool cvec = true;            ///< control vector setting requested for this prompt
+        std::vector<int64_t> pins;   ///< explicit cache-prefix token boundaries for this prompt
+        std::string emb_path;        ///< embeddings file or SVM1 manifest, resolved on the command thread in PMATCH
+        std::vector<ImgKey> imgs;    ///< image/video keys resolved from the embeddings file when `has_imgs` is true
+        bool has_imgs = false;       ///< true when `imgs` carries the prompt's exact image/video identities
     };
     std::map<uint64_t, HeldPrompt> prompts{};
     /// Prompts held at once at most: past it the oldest goes (a request that never freed its prompt). Every slot's request
@@ -387,7 +390,7 @@ public:
                                      bool cvec = true) const;
     /// Holds a prompt and returns its handle.
     uint64_t hold_prompt(HeldPrompt&& p);
-    /// PROMPTI [img] [emb=<path>] [cvec=0|1] <id,id,...>, from the input thread: held and answered.
+    /// PROMPTI [img] [emb=<path>] [cvec=0|1] [pin=...] <id,id,...>, from the input thread: held and answered.
     void take_prompt_ids(const std::string& line);
     /// PMATCH <handle> | PFREE <handle>, from the main loop.
     void prompt_command(const std::string& line);

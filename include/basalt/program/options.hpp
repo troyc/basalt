@@ -187,6 +187,15 @@ struct CommonOptions {
     /// --serve: a prompt read from token 0 is also checkpointed at its first turn boundary - the end of the system
     /// prompt, which every chat of the same client shares - when that is at least N tokens (0 = never)
     int64_t prompt_cache_root = 2048;
+    /// --serve: explicit prefix pins kept in host RAM (KV + running state, LRU). Default 16, growing to at least
+    /// twice the batch slot count when not set explicitly; 0 turns explicit prefix pinning off.
+    int prompt_cache_pins = 16;
+    bool prompt_cache_pins_given = false;
+    int resolved_prompt_cache_pins() const {
+        if (prompt_cache <= 0) return 0;
+        if (prompt_cache_pins_given) return prompt_cache_pins;
+        return std::max(prompt_cache_pins, 2 * std::max(0, batch));
+    }
     /// --serve: the token that opens a chat turn (the pack's own, or --turn-token).  The last one in a prompt is where the chat's
     /// history ends and the new assistant turn begins, which is the checkpoint the next request can reuse.
     int64_t turn_token = -1;

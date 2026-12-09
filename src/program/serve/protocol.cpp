@@ -349,13 +349,15 @@ int Runtime::init_protocol() {
             const size_t lead = tk[0] == "PROMPT" ? 1 : tk[0] == "GENT" ? 2 : 3;   // the command, [the slot,] max_new
             std::string head = tk[0] == "PROMPT" ? tk[0] : tk[0].substr(0, tk[0].size() - 1);
             long long nbytes = -1;
-            std::string plain_text, cut_text;
+            std::string plain_text, cut_text, pin_byte_text, pin_tok_text;
             bool sp = true;   // sp=0: tokenize the payload as plain text (no special tokens; the raw-completion API)
             bool cvec = true;
             for (size_t i = 1; i < tk.size(); ++i) {
                 if (i < lead) head += " " + tk[i];
                 else if (tk[i].rfind("plain=", 0) == 0) plain_text = tk[i].substr(6);
                 else if (tk[i].rfind("cut=", 0) == 0) cut_text = tk[i].substr(4);
+                else if (tk[i].rfind("pin_byte=", 0) == 0) pin_byte_text = tk[i].substr(9);
+                else if (tk[i].rfind("pin_tok=", 0) == 0) pin_tok_text = tk[i].substr(8);
                 else if (tk[i] == "sp=0") sp = false;
                 else if (tk[0] == "PROMPT" && (tk[i] == "cvec=0" || tk[i] == "cvec=1")) cvec = tk[i][5] != '0';
                 else if (tk[i].find('=') != std::string::npos) head += " " + tk[i];
@@ -396,20 +398,86 @@ int Runtime::init_protocol() {
                 p = (size_t) (e - cut_text.c_str());
                 if (p < cut_text.size() && cut_text[p] == ',') ++p;
             }
+            std::vector<size_t> pin_bytes;
+            for (size_t p = 0; p < pin_byte_text.size();) {
+                char* e = nullptr;
+                const unsigned long long b = std::strtoull(pin_byte_text.c_str() + p, &e, 10);
+                if (e == pin_byte_text.c_str() + p || (*e != '\0' && *e != ',') || b > payload.size()) {
+                    line_out = "ERR_GENT bad pin_byte list: byte offsets into the text";
+                    return true;
+                }
+                pin_bytes.push_back((size_t) b);
+                p = (size_t) (e - pin_byte_text.c_str());
+                if (p < pin_byte_text.size() && pin_byte_text[p] == ',') ++p;
+            }
+            std::vector<int64_t> pin_toks;
+            for (size_t p = 0; p < pin_tok_text.size();) {
+                char* e = nullptr;
+                errno = 0;
+                const long long t = std::strtoll(pin_tok_text.c_str() + p, &e, 10);
+                if (e == pin_tok_text.c_str() + p || (*e != '\0' && *e != ',') || errno != 0 || t < 1) {
+                    line_out = "ERR_GENT bad pin_tok list: positive token offsets";
+                    return true;
+                }
+                pin_toks.push_back((int64_t) t);
+                p = (size_t) (e - pin_tok_text.c_str());
+                if (p < pin_tok_text.size() && pin_tok_text[p] == ',') ++p;
+            }
             std::vector<int32_t> tids;
             std::string terr;
             if (!text_tokenizer.encode(payload, sp, spans, cuts, tids, terr)) { line_out = "ERR_GENT tokenizer: " + terr; return true; }
             if (tids.empty()) { line_out = "ERR_GENT empty prompt"; return true; }
+            std::vector<int64_t> resolved_pins;
+            for (int64_t t : pin_toks) {
+                if (t >= (int64_t) tids.size()) {
+                    line_out = "ERR_GENT pin_past_end token=" + std::to_string(t) + " prompt=" + std::to_string(tids.size()) +
+                               ": cache_prefix tokens (" + std::to_string(t) + ") must be less than prompt length (" +
+                               std::to_string(tids.size()) + ")";
+                    return true;
+                }
+                resolved_pins.push_back(t);
+            }
+            if (!pin_bytes.empty()) {
+                std::sort(pin_bytes.begin(), pin_bytes.end());
+                pin_bytes.erase(std::unique(pin_bytes.begin(), pin_bytes.end()), pin_bytes.end());
+                size_t acc = 0, tok_i = 0;
+                for (size_t b : pin_bytes) {
+                    while (tok_i < tids.size()) {
+                        const size_t sz = text_tokenizer.token_bytes(tids[tok_i]).size();
+                        if (acc + sz > b) break;
+                        acc += sz;
+                        ++tok_i;
+                    }
+                    if (tok_i == 0 || tok_i >= tids.size()) {
+                        basalt::log::warn("basalt serve", "cache_prefix byte offset %zu mapped to token %zu of %zu; skipped",
+                                          b, tok_i, tids.size());
+                        continue;
+                    }
+                    resolved_pins.push_back((int64_t) tok_i);
+                }
+            }
+            if (!resolved_pins.empty()) {
+                std::sort(resolved_pins.begin(), resolved_pins.end());
+                resolved_pins.erase(std::unique(resolved_pins.begin(), resolved_pins.end()), resolved_pins.end());
+            }
             if (tk[0] == "PROMPT") {
                 const size_t n = tids.size();
                 HeldPrompt hp;
                 hp.ids = std::move(tids);
                 hp.cvec = cvec;
+                hp.pins = std::move(resolved_pins);
                 const uint64_t handle = hold_prompt(std::move(hp));
                 std::printf("PROMPT %llu %zu\n", (unsigned long long) handle, n);
                 std::fflush(stdout);
                 line_out.clear();
                 return true;
+            }
+            if (!resolved_pins.empty()) {
+                head += " pin=";
+                for (size_t i = 0; i < resolved_pins.size(); ++i) {
+                    if (i > 0) head += ',';
+                    head += std::to_string(resolved_pins[i]);
+                }
             }
             std::lock_guard<std::mutex> lk(gent_mu);
             const uint64_t seq = ++gent_seq;

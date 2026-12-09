@@ -179,6 +179,9 @@ Flow Request::restore() {
     slot_ck = from.at;
     slot_chain = from.chain;
     parked = runtime_.conversations->best(ids32, runtime_.req_imgs, want_cvec);
+    pin_hit = runtime_.o.prompt_cache > 0 && runtime_.pins.enabled()
+                  ? runtime_.pins.best(ids32, runtime_.req_imgs, want_cvec)
+                  : basalt::core::PrefixPinCache::Match{};
 
     in_tokens = parked.tokens;   // where the incoming image continues: the RAM tier's match or the disk's
     in_live = parked.live;
@@ -186,9 +189,11 @@ Flow Request::restore() {
     // RAM guard's wait below (the read takes RAM)
     on_disk = runtime_.disk.enabled() ? runtime_.disk.best(ids32.data(), ids32.size(), runtime_.req_imgs, want_cvec)
                        : basalt::core::ConversationStore::Match{};
-    from_disk = on_disk.tokens > std::max({resume, slot_tokens, parked.tokens});
+    const int64_t vram_best = std::max(resume, slot_tokens);
+    from_pin = pin_hit.tokens > vram_best && pin_hit.tokens >= parked.tokens && pin_hit.tokens >= on_disk.tokens;
+    from_disk = !from_pin && on_disk.tokens > std::max({resume, slot_tokens, parked.tokens});
     incoming_lent = false;
-    if (!from_disk && parked.tokens > std::max(resume, slot_tokens)) {
+    if (!from_pin && !from_disk && parked.tokens > vram_best) {
         incoming_lent = runtime_.conversations->shares_start_only(parked);
         runtime_.conversations->note_hit(parked.index);
         incoming.emplace(runtime_.conversations->take(parked.index));
@@ -209,7 +214,7 @@ Flow Request::restore() {
             basalt::log::info("basalt serve", "RAM low (%llu MiB free < %llu MiB guard), as through the last wait: "
                               "the request starts without waiting", (unsigned long long) (avail >> 20),
                               (unsigned long long) (floor >> 20));
-        } else if (!basalt::platform::ram_continues_live(from_live && !incoming && !from_disk && slot_source < 0,
+        } else if (!basalt::platform::ram_continues_live(from_live && !incoming && !from_disk && !from_pin && slot_source < 0,
                                                           n - resume)) {
             uint64_t avail = 0, floor = 0;
             (void) basalt::platform::ram_guard_level(&avail, &floor);
@@ -315,9 +320,11 @@ Flow Request::restore() {
             in_tokens = on_disk.tokens;
             in_live = true;
         }
-        if (!incoming) {   // not read: the RAM tier's match, when the shed left one
+        if (!incoming) {   // not read: fall back to a pin or the RAM tier's match, when the shed left one
             const auto again = runtime_.conversations->best(ids32, runtime_.req_imgs, want_cvec);
-            if (again.tokens > std::max(resume, slot_tokens)) {
+            if (pin_hit.tokens > vram_best && pin_hit.tokens >= again.tokens) {
+                from_pin = true;
+            } else if (again.tokens > vram_best) {
                 incoming_lent = runtime_.conversations->shares_start_only(again);
                 runtime_.conversations->note_hit(again.index);
                 incoming.emplace(runtime_.conversations->take(again.index));
@@ -326,9 +333,9 @@ Flow Request::restore() {
             }
         }
     }
-    if (incoming) slot_source = -1;
+    if (incoming || from_pin) slot_source = -1;
     // a read that gave way in this slot, the same request again: on with it as if it had not stopped
-    if (own_partial && from_live && !incoming && slot_source < 0) {
+    if (own_partial && from_live && !incoming && !from_pin && slot_source < 0) {
         resumed_partial = true;
         resumed_from0 = own_partial_from0;
         resumed_chunk = own_partial_chunk;
@@ -343,8 +350,8 @@ Flow Request::restore() {
     const bool skip_untiered = untiered && incoming && runtime_.live_ok && incoming->cvec == runtime_.cvec_cached &&
         basalt::core::untiered_shares_turn(runtime_.checks, incoming->checkpoints, ids32, runtime_.req_imgs, in_tokens);
     // slot_ck stays valid: the ckd_finish at the read's start drained every save, none starts before here, a failed one leaves every chain
-    if (!skip_untiered && (!from_live || incoming || slot_source >= 0) &&
-        !runtime_.park_current(incoming ? incoming->bytes() : 0, incoming || slot_source >= 0 ? 0 : resume)) {
+    if (!skip_untiered && (!from_live || incoming || from_pin || slot_source >= 0) &&
+        !runtime_.park_current(incoming ? incoming->bytes() : 0, incoming || from_pin || slot_source >= 0 ? 0 : resume)) {
         std::printf("ERR %s\n", runtime_.err.c_str());
         return Flow::error;
     }
@@ -408,6 +415,9 @@ Flow Request::restore() {
     runtime_.park_keep = -1;
     // already set when a disk tier was read: that read is part of what the restore's time covers
     if (restore_t0.time_since_epoch().count() == 0) restore_t0 = Clock::now();
+    if (from_pin) {
+        if (const Flow flow = restore_pin(); flow != Flow::proceed) return flow;
+    }
     if (incoming) {
         if (const Flow flow = restore_image(); flow != Flow::proceed) return flow;
     }
@@ -451,6 +461,8 @@ Flow Request::restore() {
         runtime_.report_conversations((long long) resume, restore_ms);
     }
     runtime_.ckd_finish();
+    if (runtime_.o.prompt_cache > 0 && runtime_.pins.enabled())
+        runtime_.pins.touch_prefixes(ids32, runtime_.req_imgs, want_cvec);
     if (want_cvec != runtime_.cvec_cached) {
         runtime_.live_ok = false;
         runtime_.checks.clear();

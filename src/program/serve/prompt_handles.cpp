@@ -63,6 +63,20 @@ void Runtime::take_prompt_ids(const std::string& cmd) {
             at += 6;
             continue;
         }
+        if (std::strncmp(at, "pin=", 4) == 0) {
+            at += 4;
+            const char* end = at;
+            while (*end != '\0' && *end != ' ') ++end;
+            std::string pin_str(at, (size_t) (end - at));
+            std::string pe;
+            if (!cli::parse_i64_list(pin_str.c_str(), p.pins, pe)) {
+                std::printf("PROMPT ERR bad pin list: %s\n", pe.c_str());
+                std::fflush(stdout);
+                return;
+            }
+            at = end;
+            continue;
+        }
         break;
     }
     std::vector<int64_t> v;
@@ -71,6 +85,14 @@ void Runtime::take_prompt_ids(const std::string& cmd) {
         std::printf("PROMPT ERR bad request: %s\n", pe.c_str());
         std::fflush(stdout);
         return;
+    }
+    for (int64_t t : p.pins) {
+        if (t < 1 || t >= (int64_t) v.size()) {
+            std::printf("PROMPT ERR pin_past_end token=%lld prompt=%zu: cache_prefix tokens (%lld) must be less than prompt length (%zu)\n",
+                        (long long) t, v.size(), (long long) t, v.size());
+            std::fflush(stdout);
+            return;
+        }
     }
     p.ids.assign(v.begin(), v.end());
     // Both embeddings formats are resolved on the command thread (PMATCH): the reader thread answers STOP and other
@@ -127,6 +149,26 @@ void Runtime::prompt_command(const std::string& cmd) {
     std::string reply = "PMATCH " + std::to_string((unsigned long long) handle);
     for (const SlotMeet& m : slot_meets(p.ids, p.media, p.imgs, p.has_imgs, p.cvec))
         reply += " " + std::to_string((long long) m.match) + ":" + std::to_string((long long) m.held);
+    if (pins.enabled()) {
+        int64_t pm = 0;
+        if (!p.media || p.has_imgs) {
+            pm = pins.best(p.ids, p.imgs, p.cvec).tokens;
+        } else {
+            // Without resolved image keys, text-only pins before the first media pad token are still valid.
+            const int64_t vpad = o.video_pad_id;
+            const auto is_pad = [&](int32_t id) {
+                return (o.image_pad_id >= 0 && id == o.image_pad_id) || (vpad >= 0 && id == vpad);
+            };
+            size_t first_media = p.ids.size();
+            for (size_t i = 0; i < p.ids.size(); ++i)
+                if (is_pad(p.ids[i])) { first_media = i; break; }
+            const size_t limit = std::min(first_media + 1, p.ids.size());
+            const std::vector<int32_t> pre(p.ids.begin(), p.ids.begin() + (std::ptrdiff_t) limit);
+            const std::vector<ImgKey> no_imgs;
+            pm = pins.best(pre, no_imgs, p.cvec).tokens;
+        }
+        if (pm > 0) reply += " pin=" + std::to_string((long long) pm);
+    }
     std::printf("%s\n", reply.c_str());
     std::fflush(stdout);
 }
