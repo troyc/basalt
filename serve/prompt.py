@@ -35,17 +35,21 @@ def kv_room_error(message: str) -> ValueError:
 
 
 class PromptText:
-    def __init__(self, tokenizer, text: str, plain=(), tail: str = "", clip: bool = False, cuts=()):
+    def __init__(self, tokenizer, text: str, plain=(), tail: str = "", clip: bool = False, cuts=(),
+                 pin_chars=(), pin_tokens=()):
         self.tok = tokenizer
         self.text = text            # what the engine tokenizes: the rendered prompt, then `tail`
         self.body = text[:len(text) - len(tail)] if tail else text
         self.tail = tail            # the forced opening of a call, encoded on its own like the engine does
         self.plain = list(plain)    # character spans of `body` where special-token text stays text
         self.cuts = list(cuts)      # character offsets of `body` where tokenizing starts afresh (an encoder's segments)
+        self.pin_chars = sorted(set(int(p) for p in pin_chars if int(p) > 0))
+        self.pin_tokens = sorted(set(int(p) for p in pin_tokens if int(p) > 0))
         self.clip = clip            # max_new is a cap: cut to the room the context leaves
         self.n: int | None = None   # prompt tokens, from the engine's PT line
         self.max_new: int | None = None   # the answer cap the engine settled on
         self._ids: list[int] | None = None
+        self._resolved_pins: list[int] | None = None
 
     def ids(self) -> list[int]:
         if self._ids is None:
@@ -93,11 +97,57 @@ class PromptText:
         at = self._byte_offsets(self.cuts)
         return sorted(set(at.values()))
 
+    def byte_pins(self) -> list[int]:
+        """The explicit character-offset pins as ascending byte offsets into the UTF-8 text."""
+        if not self.pin_chars:
+            return []
+        at = self._byte_offsets(self.pin_chars)
+        return sorted(set(b for b in at.values() if b > 0))
+
     def header_words(self) -> str:
-        """The ` plain=a:b,...` and ` cut=c,...` words of the engine's PROMPT and GENT lines (empty when none)."""
+        """The ` plain=a:b,...`, ` cut=c,...`, ` pin_byte=...`, and ` pin_tok=...` words of PROMPT and GENT."""
         spans, cuts = self.byte_spans(), self.byte_cuts()
+        pin_bytes = self.byte_pins()
         return ((" plain=" + ",".join(f"{a}:{b}" for a, b in spans) if spans else "") +
-                (" cut=" + ",".join(map(str, cuts)) if cuts else ""))
+                (" cut=" + ",".join(map(str, cuts)) if cuts else "") +
+                (" pin_byte=" + ",".join(map(str, pin_bytes)) if pin_bytes else "") +
+                (" pin_tok=" + ",".join(map(str, self.pin_tokens)) if self.pin_tokens else ""))
+
+    def resolved_pins(self) -> list[int]:
+        """Resolved token-index pins when tokenizing in Python (validates pin_tokens against len(ids))."""
+        if self._resolved_pins is not None:
+            return self._resolved_pins
+        ids = self.ids()
+        out: list[int] = []
+        for t in self.pin_tokens:
+            if t >= len(ids):
+                raise ValueError(f"cache_prefix.tokens ({t}) must be less than prompt length ({len(ids)})")
+            out.append(t)
+        if self.pin_chars:
+            target_bytes = self.byte_pins()
+            tok_bytes_fn = getattr(self.tok, "token_bytes", None)
+            if tok_bytes_fn is not None:
+                acc, i = 0, 0
+                for b in target_bytes:
+                    while i < len(ids):
+                        sz = len(tok_bytes_fn(ids[i]))
+                        if acc + sz > b:
+                            break
+                        acc += sz
+                        i += 1
+                    if 0 < i < len(ids):
+                        out.append(i)
+            else:
+                for ch in self.pin_chars:
+                    prefix = self.body[:ch]
+                    sub_plain = [(a, min(b, ch)) for a, b in self.plain if a < ch]
+                    sub_cuts = [c for c in self.cuts if c < ch]
+                    pre_ids = self.tok.encode(prefix, parse_special=True, plain=sub_plain, cuts=sub_cuts) \
+                        if sub_plain or sub_cuts else self.tok.encode(prefix, parse_special=True)
+                    if 0 < len(pre_ids) < len(ids) and ids[:len(pre_ids)] == pre_ids:
+                        out.append(len(pre_ids))
+        self._resolved_pins = sorted(set(out))
+        return self._resolved_pins
 
     def set_counted(self, n: int, max_new: int) -> None:
         self.n, self.max_new = n, max_new

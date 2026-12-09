@@ -21,6 +21,7 @@ from serve.api.logs import stream_logs
 from serve.api.responses import error_body as responses_error_body
 from serve import ROOT
 from serve.api.anthropic import anthropic_collect, anthropic_events
+from serve.api.cache_prefix import PINS_KEY, checked_cache_prefix
 from serve.api.documents import sources as document_sources
 from serve.engine.errors import (ClientGone, EngineDied, EngineError, EngineStarting, EngineStuck, GpuBusy, ModelBusy,
                                  ModelUnavailable, ServerStarting)
@@ -1076,6 +1077,7 @@ def make_handler(target: Service | Router):
             include_usage = checked_stream_options(req)       # and a stream_options that is not an object
             self.svc.require_more_samplers(req)              # likewise a sampler the server was not started for
             checked_return_progress(req)                      # and a return_progress that is not a boolean
+            cache_prefix = checked_cache_prefix(req, messages)  # and a malformed cache_prefix is a 400 before streaming
             max_new = _checked_max_tokens(req, "max_completion_tokens", "max_tokens")   # 0/-1: the rest of the context
             req[GRAMMAR_KEY] = self._explicit_grammar(req, self.svc.grammar_for(
                 tools, req.get("tool_choice"), req.get("tools"), req.get("response_format")))
@@ -1086,8 +1088,12 @@ def make_handler(target: Service | Router):
             self._take_turn(bool(req.get("stream")), messages=messages)
             self.svc.load()
             req[BIAS_KEY] = checked_bias(req, self.svc.engine)     # a bad logit_bias is a 400 before streaming
+            id_pins: list[int] = []
             ids, thinking, max_new = self.svc.prepare(messages, tools, kw, max_new, force=force,
-                                                 image_access=self._image_access())
+                                                 image_access=self._image_access(),
+                                                 cache_prefix=cache_prefix, out_pins=id_pins)
+            if id_pins:
+                req[PINS_KEY] = id_pins
             _debug_req("openai", req, messages, tools, max_new, thinking, len(ids))
             cancel = self._client_cancel()
             chunks = primed(self.svc.monitor.capture(
