@@ -194,6 +194,10 @@ Flow Runtime::dispatch() {
         // lose goes to disk, then the idle conversations whose time is up leave VRAM, one at a time while no line
         // waits
         bool got = try_next_line(line), parking = true;
+        if (!got && !asleep && has_pending_pins()) {
+            const BusyScope busy_scope("pin prefix");
+            flush_pending_pins(-1);
+        }
         if (!got && !asleep) prefault_during_idle();
         std::string pe;
         while (!asleep && !got && (disk.enabled() || parking)) {
@@ -276,7 +280,10 @@ Flow Runtime::dispatch() {
             }
             void model(bool down, std::string& err, std::string& reply) {
                 const BusyScope busy_scope(down ? "sleep" : "wake");
-                if (down) rt.shed_park_pool();
+                if (down) {
+                    rt.flush_pending_pins(-1);
+                    rt.shed_park_pool();
+                }
                 rt.sleep_command(down, err, reply);
             }
             // asleep, the driver holds the engine's GPU state in RAM until the wake: the RAM guard judges no reading

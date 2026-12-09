@@ -157,9 +157,9 @@ protected:
     int64_t root_at{};
     int64_t media_at{};
     int64_t media_prefix_at{};
-    /// Whether the read stops at `to` with a conversation checkpoint: the root, either edge of the last picture, the turn, or a pin.
+    /// Whether the read stops at `to` with a conversation checkpoint: the root, either edge of the last picture, or the turn.
     bool part_checkpoint(int64_t to) const {
-        return to == turn_at || to == root_at || to == media_at || to == media_prefix_at || is_pin_stop(to);
+        return to == turn_at || to == root_at || to == media_at || to == media_prefix_at;
     }
     int64_t at{};
     int64_t fold_p0{};

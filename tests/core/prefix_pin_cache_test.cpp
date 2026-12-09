@@ -2,6 +2,7 @@
 #include "basalt/core/prefix_pin_cache.hpp"
 
 #include <cstdio>
+#include <type_traits>
 #include <vector>
 
 namespace {
@@ -11,12 +12,15 @@ using basalt::core::ConversationKv;
 using basalt::core::PinnedPrefix;
 using basalt::core::PrefixPinCache;
 
+static_assert(std::is_same_v<decltype(PinnedPrefix::state), std::vector<uint8_t>>,
+              "PinnedPrefix::state must use ordinary heap memory, not PooledAlloc");
+
 PinnedPrefix make_pin(std::vector<int32_t> ids, size_t kv_bytes = 1024, bool cvec = true,
                       std::vector<ConversationImageKey> imgs = {}) {
     PinnedPrefix p;
-    p.state.ids = std::move(ids);
-    p.state.imgs = std::move(imgs);
-    p.state.state_a.assign(64, 1);
+    p.ids = std::move(ids);
+    p.imgs = std::move(imgs);
+    p.state.assign(64, 1);
     p.cvec = cvec;
     ConversationKv layer;
     layer.k.resize(kv_bytes);
@@ -67,7 +71,7 @@ int run_prefix_pin_cache_test() {
         // Non-destructive get: can be restored repeatedly by concurrent slots
         const PinnedPrefix& got1 = cache.get(m1.index);
         const PinnedPrefix& got2 = cache.get(m1.index);
-        if (!check(got1.state.ids == exact && got2.state.ids == exact, "non-destructive get")) return 1;
+        if (!check(got1.ids == exact && got2.ids == exact, "non-destructive get")) return 1;
         if (!check(cache.size() == 1 && cache.hits() == 2, "hits counted, entry kept")) return 1;
     }
 
@@ -136,6 +140,45 @@ int run_prefix_pin_cache_test() {
         if (!check(cache.has({3, 3}, {}, true), "newest pin remains after shed")) return 1;
         const size_t freed = cache.clear();
         if (!check(freed > 0 && cache.size() == 0 && cache.bytes() == 0, "clear frees all")) return 1;
+        if (!check(cache.try_get(0) == nullptr, "try_get returns nullptr after clear")) return 1;
+    }
+
+    // 7. erase() removes a failing pin and updates byte accounting
+    {
+        PrefixPinCache cache(4);
+        cache.put(make_pin({1, 2}, 1024));
+        cache.put(make_pin({1, 2, 3, 4}, 2048));
+        const size_t b_before = cache.bytes();
+        const auto m = cache.best(std::vector<int32_t>{1, 2, 3, 4, 5}, {}, true);
+        if (!check(m.tokens == 4, "longest pin matched before erase")) return 1;
+        if (!check(cache.erase(m.index), "erase returns true")) return 1;
+        if (!check(!cache.erase(99), "out-of-range erase returns false")) return 1;
+        if (!check(cache.size() == 1 && cache.bytes() < b_before, "erase shrinks size and bytes")) return 1;
+        const auto m2 = cache.best(std::vector<int32_t>{1, 2, 3, 4, 5}, {}, true);
+        if (!check(m2.tokens == 2, "shorter pin matches after erasing longer failing pin")) return 1;
+    }
+
+    // 8. Byte budget: evicts LRU pins by bytes and refuses pins exceeding the total budget
+    {
+        PrefixPinCache off_by_bytes(8, 0);
+        if (!check(!off_by_bytes.enabled(), "zero byte budget disables cache")) return 1;
+
+        const size_t one_pin = make_pin({1, 1}, 4096).bytes();
+        PrefixPinCache budgeted(16, one_pin * 2 + 512);
+        if (!check(budgeted.enabled() && budgeted.budget() == one_pin * 2 + 512, "budgeted enabled")) return 1;
+        if (!check(budgeted.put(make_pin({1, 1}, 4096)), "put 1 within budget")) return 1;
+        if (!check(budgeted.put(make_pin({2, 2}, 4096)), "put 2 within budget")) return 1;
+        // Touch pin 1 so pin 2 becomes LRU
+        (void) budgeted.touch({1, 1}, {}, true);
+        // Pin 3 forces byte-budget eviction of LRU pin 2 even though count (2) < capacity (16)
+        if (!check(budgeted.put(make_pin({3, 3}, 4096)), "put 3 evicts LRU to fit byte budget")) return 1;
+        if (!check(budgeted.size() == 2 && budgeted.bytes() <= budgeted.budget(), "byte budget respected")) return 1;
+        if (!check(budgeted.has({1, 1}, {}, true) && !budgeted.has({2, 2}, {}, true) && budgeted.has({3, 3}, {}, true),
+                   "LRU victim evicted on byte budget")) return 1;
+        // Oversized single pin is refused without evicting existing pins
+        if (!check(!budgeted.put(make_pin({9, 9}, one_pin * 4)), "oversized pin refused")) return 1;
+        if (!check(budgeted.size() == 2 && budgeted.has({1, 1}, {}, true) && budgeted.has({3, 3}, {}, true),
+                   "existing pins preserved when oversized pin refused")) return 1;
     }
 
     std::printf("prefix_pin_cache_test: OK\n");

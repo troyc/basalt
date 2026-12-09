@@ -520,6 +520,7 @@ void Runtime::end_slot(int b, const char* fin) {
 }
 
 void Runtime::drop_slot(int b) {
+    flush_pending_pins(b);
     BSlot& sl = bs[(size_t) b];
     sl.ids.clear();
     sl.imgs.clear();

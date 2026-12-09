@@ -70,7 +70,9 @@ public:
         }
         conversations.emplace((size_t) o.conversation_cache_mib << 20, (size_t) o.conversation_cache_slots,
                               o.conversation_cache_eviction == CommonOptions::ConversationEviction::Value);
-        pins = basalt::core::PrefixPinCache((size_t) o.resolved_prompt_cache_pins());
+        pins = basalt::core::PrefixPinCache((size_t) o.resolved_prompt_cache_pins(),
+                                            (size_t) std::max<int64_t>(0, o.prompt_cache_pins_mib) << 20);
+        pending_pins_.resize(sessions_.size());
         if (o.conversation_cache_mib > 0 && o.conversation_cache_eviction == CommonOptions::ConversationEviction::Value)
             basalt::log::info("basalt serve", "conversation cache: value eviction, the least expected prefill saved per MiB leaves first");
         // Parked conversations are the one host region here nothing else pins, so left alone the OS compresses them
@@ -225,6 +227,7 @@ public:
                 if (!sl.active) sl.cached = false;
             (void) conversations->take_reuse(&session());
             while (conversations->size() > 0) (void) conversations->take(0);
+            clear_pending_pins(-1);
             (void) pins.clear();
         }
     }
@@ -469,6 +472,7 @@ public:
         cks.clear();
         if (b == 0 && slot0_solo()) clear_solo_book();
 
+        flush_pending_pins(b < 0 ? 0 : b);
         const int64_t freed = session().trim_kv(0);
         char where[96];
         if (!has_conv) std::snprintf(where, sizeof where, "uncached");
@@ -947,7 +951,8 @@ public:
     }
 
     /// The running state as it is now, into `to`: when this returns it has landed.
-    basalt::model::Result save_running_now(basalt::core::CheckpointBytes& to, int64_t pos) {
+    template <class ByteVec>
+    basalt::model::Result save_running_now(ByteVec& to, int64_t pos) {
         basalt::core::RunningState rs;
         if (const basalt::model::Result r = session().running_state(pos, true, rs); !r.ok()) return r;
         to.resize(rs.bytes());
@@ -963,12 +968,12 @@ public:
         return session().running_state(pos, false, rs).ok() ? rs.bytes() : 0;
     }
     /// A checkpoint's or a parked conversation's running state back into the session.
-    basalt::model::Result restore_running_from(const basalt::core::CheckpointBytes& from, int64_t pos) {
+    basalt::model::Result restore_running_from(const uint8_t* data, size_t size, int64_t pos) {
         basalt::core::RunningState rs;
         if (const basalt::model::Result r = session().running_state(pos, false, rs); !r.ok()) return r;
-        if (from.size() != rs.bytes()) return {basalt::model::Status::Error, "a checkpoint's running state has the wrong size"};
+        if (size != rs.bytes()) return {basalt::model::Status::Error, "a checkpoint's running state has the wrong size"};
         std::string e;
-        const uint8_t* at = from.data() + rs.head.size();
+        const uint8_t* at = data + rs.head.size();
         if (!ckd.restore({{at, rs.regions}}, (cudaStream_t) rs.stream, e)) return {basalt::model::Status::Error, e};
         if (!rs.peer_regions.empty()) {
             const basalt::core::OnDevice on(rs.peer_device);
@@ -981,13 +986,16 @@ public:
             if (later.regions.empty()) continue;
             if (fi >= kFurtherCkpt) return {basalt::model::Status::Error, "a layer split runs on at most 8 cards"};
             const basalt::core::OnDevice on(later.device);
-            const std::vector<basalt::core::RestoreSegment> later_seg{{from.data() + skip, later.regions}};
+            const std::vector<basalt::core::RestoreSegment> later_seg{{data + skip, later.regions}};
             if (!ckd_further[fi].restore(later_seg, (cudaStream_t) later.stream, e))
                 return {basalt::model::Status::Error, e};
             skip += basalt::core::RunningState::sum(later.regions);
             ++fi;
         }
-        return session().running_restored(pos, from.data());
+        return session().running_restored(pos, data);
+    }
+    basalt::model::Result restore_running_from(const basalt::core::CheckpointBytes& from, int64_t pos) {
+        return restore_running_from(from.data(), from.size(), pos);
     }
 
     /// The pool every chain's checkpoints share (page-locked host blocks, their pages written: what --checkpoint-pool-mib
@@ -1077,7 +1085,7 @@ public:
     // slot waits for room instead, as one does for a slot's end.
     std::vector<std::pair<double, int>> pool_idle(int keep, bool solo) const {
         std::vector<std::pair<double, int>> idle;
-        if (disk.writing_here()) return idle;
+        if (disk.writing_here() || pinning_beside_) return idle;
         for (int b = 0; b < (int) bs.size(); ++b) {
             const BSlot& sl = bs[(size_t) b];
             if (b != keep && sl.cached && !sl.active && !sl.partial) idle.emplace_back(sl.idle_busy, b);
@@ -1181,6 +1189,9 @@ public:
             noted = since;
             return false;
         }
+        bool pin_failed = false;
+        flush_pending_pins(b < 0 ? 0 : b, failed != nullptr ? &pin_failed : nullptr);
+        if (pin_failed) *failed = true;
         session().kv_trim(0);
         set_active(active);
         if (b >= 0) bs[(size_t) b].cached = false;
@@ -1298,6 +1309,248 @@ public:
         return false;
     }
 
+    /// Deferred pin capture queued after prompt_end() so save_cells() runs at idle or before overwrite, never
+    /// delaying the request's first token or concurrent decoding slots.
+    struct PendingPin {
+        std::vector<int32_t> ids;
+        std::vector<ImgKey> imgs;
+        std::vector<uint8_t> state;
+        bool cvec = true;
+    };
+
+    void queue_pending_pin(int slot, PendingPin&& pp) {
+        if (slot < 0 || (size_t) slot >= pending_pins_.size() || !pins.enabled()) return;
+        auto& q = pending_pins_[(size_t) slot];
+        for (const PendingPin& existing : q)
+            if (existing.cvec == pp.cvec && existing.ids == pp.ids && existing.imgs == pp.imgs) return;
+        q.push_back(std::move(pp));
+    }
+
+    int64_t best_pending_pin_match(const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs,
+                                   bool cvec) const override {
+        if (!pins.enabled()) return 0;
+        int64_t best = 0;
+        for (const auto& q : pending_pins_) {
+            for (const PendingPin& pp : q) {
+                if (pp.cvec != cvec) continue;
+                const int64_t m = basalt::core::prefix_pin_match(pp.ids, pp.imgs, ids, imgs);
+                if (m > best) best = m;
+            }
+        }
+        return best;
+    }
+
+    bool has_pending_pins() const override {
+        for (const auto& q : pending_pins_)
+            if (!q.empty()) return true;
+        return false;
+    }
+
+    void clear_pending_pins(int b = -1) override {
+        if (b < 0) {
+            for (auto& q : pending_pins_) q.clear();
+        } else if ((size_t) b < pending_pins_.size()) {
+            pending_pins_[(size_t) b].clear();
+        }
+    }
+
+    /// Materializes `todo` from slot `b` in order.  After a failed window beside one (`failed`), the rest go back to the
+    /// slot's queue: the window was another slot's, so this slot's cells still hold them.
+    void materialize_pins(int b, std::vector<PendingPin>& todo, bool* failed) {
+        size_t i = 0;
+        while (i < todo.size()) {
+            materialize_pin(b, std::move(todo[i++]), failed);
+            if (failed != nullptr && *failed) break;
+        }
+        for (; i < todo.size(); ++i) pending_pins_[(size_t) b].push_back(std::move(todo[i]));
+    }
+
+    void flush_pending_pins(int b = -1, bool* failed = nullptr) override {
+        if (b < 0) {
+            for (int s = 0; s < (int) pending_pins_.size(); ++s) {
+                flush_pending_pins(s, failed);
+                if (failed != nullptr && *failed) return;
+            }
+            return;
+        }
+        if ((size_t) b >= pending_pins_.size() || pending_pins_[(size_t) b].empty()) return;
+        std::vector<PendingPin> todo;
+        todo.swap(pending_pins_[(size_t) b]);
+        materialize_pins(b, todo, failed);
+    }
+
+    void flush_matching_pins(const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs, bool cvec,
+                             bool* failed = nullptr) override {
+        if (!pins.enabled()) return;
+        for (int s = 0; s < (int) pending_pins_.size(); ++s) {
+            auto& q = pending_pins_[(size_t) s];
+            if (q.empty()) continue;
+            std::vector<PendingPin> keep;
+            std::vector<PendingPin> matched;
+            for (PendingPin& pp : q) {
+                if (pp.cvec == cvec && basalt::core::prefix_pin_match(pp.ids, pp.imgs, ids, imgs) > 0)
+                    matched.push_back(std::move(pp));
+                else
+                    keep.push_back(std::move(pp));
+            }
+            q.swap(keep);
+            materialize_pins(s, matched, failed);
+            if (failed != nullptr && *failed) return;
+        }
+    }
+
+    void flush_pending_pins_unless_prefix(int b, const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs,
+                                          bool cvec, int64_t kept_prefix, bool* failed = nullptr) override {
+        if (b < 0 || (size_t) b >= pending_pins_.size() || pending_pins_[(size_t) b].empty()) return;
+        auto& q = pending_pins_[(size_t) b];
+        std::vector<PendingPin> keep;
+        std::vector<PendingPin> evict;
+        for (PendingPin& pp : q) {
+            const int64_t plen = (int64_t) pp.ids.size();
+            const bool preserved = pp.cvec == cvec && plen <= kept_prefix &&
+                                   basalt::core::prefix_pin_match(pp.ids, pp.imgs, ids, imgs) == plen;
+            if (preserved) keep.push_back(std::move(pp));
+            else evict.push_back(std::move(pp));
+        }
+        q.swap(keep);
+        materialize_pins(b, evict, failed);
+    }
+
+    static constexpr std::chrono::milliseconds kBesidePinGap{20};
+    static constexpr size_t kBesidePinChunkBytes = 4ull << 20;
+    static constexpr const char* kBesidePinFailed = "a batch window beside a prefix pin capture failed";
+
+    /// Copies a slot's KV cells for a pin.  With `failed`, when other slots are decoding and this slot is idle on a
+    /// streaming session, copies in bounded chunks interleaved with batch decode windows (like write_beside); `failed`
+    /// then tells a failed window (with `err` set), which ends the request.  Without it the copy holds them back.
+    basalt::model::Result save_pin_cells(int slot, std::vector<basalt::core::ConversationKv>& kv, int64_t pos,
+                                         bool* failed) {
+        basalt::model::ModelSession& s = *sessions_[(size_t) slot];
+        const bool can_beside = failed != nullptr && batch_running() && !in_window_ && s.streams_cells() &&
+                                ((size_t) slot >= bs.size() || !bs[(size_t) slot].active);
+        if (!can_beside) return s.save_cells(kv, pos);
+        std::vector<basalt::core::ConversationKvSource> src;
+        if (const basalt::model::Result r = s.cells_source(src, pos); !r.ok()) return r;
+        for (const auto& layer : src)
+            if (layer.shared) return s.save_cells(kv, pos);
+        struct PinGuard {
+            bool& on;
+            const bool prev;
+            ~PinGuard() { on = prev; }
+        } guard{pinning_beside_, pinning_beside_};
+        pinning_beside_ = true;
+        kv.clear();
+        kv.reserve(src.size());
+        auto seg = Clock::now();
+        bool window_failed = false;
+        const auto tick = [&] {
+            basalt::core::progress_beat();
+            if (window_failed || Clock::now() - seg < kBesidePinGap) return;
+            try {   // (an allocation failure in a window ends the request, as a failed window does)
+                window_failed = !prompt_decode_windows(seg, [&] { return read_window_ready(); },
+                                                       [&] { return next_batch_window(); });
+            } catch (const std::bad_alloc&) {
+                window_failed = true;
+            }
+            seg = Clock::now();
+        };
+        for (const basalt::core::ConversationKvSource& sl : src) {
+            basalt::core::ConversationKv dst;
+            dst.format = sl.format;
+            dst.cells = sl.cells;
+            dst.heads = sl.heads;
+            dst.head_dim = sl.head_dim;
+            dst.page_size = sl.page_size;
+            dst.pooled_rows = sl.pooled_rows;
+            dst.idx_dim = sl.idx_dim;
+            dst.held_from = sl.held_from;
+            basalt::core::ConversationBuffer* bufs[5] = {&dst.k, &dst.v, &dst.k_scale, &dst.v_scale, &dst.pooled};
+            for (int p = 0; p < 5; ++p) {
+                const basalt::core::ConversationBytes& cb = sl.parts[(size_t) p];
+                if (cb.size == 0) continue;
+                bufs[p]->resize_for_overwrite((size_t) cb.size);
+                const bool ok = bufs[p]->visit(0, (size_t) cb.size, [&](uint8_t* out, size_t n, size_t at) {
+                    for (size_t off = 0; off < n;) {
+                        tick();
+                        if (window_failed) return false;
+                        const size_t step = std::min<size_t>(kBesidePinChunkBytes, n - off);
+                        if (cb.view) {
+                            const uint8_t* v = cb.view((uint64_t) (at + off), (uint64_t) step);
+                            if (v == nullptr) return false;
+                            std::memcpy(out + off, v, step);
+                        } else if (!cb.read || !cb.read((uint64_t) (at + off), out + off, (uint64_t) step)) {
+                            return false;
+                        }
+                        off += step;
+                    }
+                    return true;
+                });
+                if (!ok) {
+                    kv.clear();
+                    if (!window_failed) return {basalt::model::Status::Error, "reading pin cells failed"};
+                    *failed = true;
+                    err = kBesidePinFailed;
+                    return {basalt::model::Status::Error, kBesidePinFailed};
+                }
+            }
+            kv.push_back(std::move(dst));
+        }
+        return {};
+    }
+
+    /// One deferred pin into the pin cache; `failed` as save_pin_cells'.
+    void materialize_pin(int slot, PendingPin&& pp, bool* failed = nullptr) {
+        if (!pins.enabled() || slot < 0 || (size_t) slot >= sessions_.size() || pp.ids.empty()) return;
+        if (pins.touch(pp.ids, pp.imgs, pp.cvec)) return;
+        const int64_t pos = (int64_t) pp.ids.size();
+        basalt::model::ModelSession& s = *sessions_[(size_t) slot];
+        const size_t kv_est = s.cells_bytes(pos);
+        const size_t estimate = pp.state.size() + pp.ids.size() * sizeof(int32_t) +
+                                pp.imgs.size() * sizeof(ImgKey) + kv_est;
+        if (!pins.can_fit(estimate)) {
+            basalt::log::warn("basalt serve", "prefix pin: skipped %lld tokens (%zu MiB exceeds the %zu MiB pin budget)",
+                              (long long) pos, estimate >> 20, pins.budget() >> 20);
+            return;
+        }
+        const uint64_t floor = std::max<uint64_t>(untiered_park_floor(), disk.enabled() ? disk_floor : 0);
+        // Make room within the pin budget first (evicts LRU pins, never parked conversations).
+        (void) pins.make_room(estimate);
+        if (floor > 0 && !capture_admit(estimate, floor)) {
+            basalt::platform::release_free_heap();
+            if (!capture_admit(estimate, floor)) {
+                pins.evict_until_fits([&] {
+                    basalt::platform::release_free_heap();
+                    return capture_admit(estimate, floor);
+                });
+            }
+            if (!capture_admit(estimate, floor)) {
+                basalt::log::warn("basalt serve", "prefix pin: skipped %lld tokens (%zu MiB do not fit above the %llu MiB RAM floor)",
+                                  (long long) pos, estimate >> 20, (unsigned long long) (floor >> 20));
+                return;
+            }
+        }
+        basalt::core::PinnedPrefix pin;
+        pin.ids = std::move(pp.ids);
+        pin.imgs = std::move(pp.imgs);
+        pin.state = std::move(pp.state);
+        pin.cvec = pp.cvec;
+        const basalt::model::Result r = save_pin_cells(slot, pin.kv, pos, failed);
+        if (!r.ok()) {
+            basalt::log::warn("basalt serve", "prefix pin: saving cells for %lld tokens failed (%s); skipped",
+                              (long long) pos, r.message.c_str());
+            return;
+        }
+        const size_t bytes = pin.bytes();
+        if (!pins.put(std::move(pin))) {
+            basalt::log::warn("basalt serve", "prefix pin: skipped %lld tokens (%.1f MiB exceeds the %zu MiB pin budget)",
+                              (long long) pos, (double) bytes / 1048576.0, pins.budget() >> 20);
+            return;
+        }
+        basalt::log::info("basalt serve", "prefix pin: saved %lld tokens (%.1f MiB; pins=%zu/%zu, %.1f/%zu MiB)",
+                          (long long) pos, (double) bytes / 1048576.0, pins.size(), pins.capacity(),
+                          (double) pins.bytes() / 1048576.0, pins.budget() >> 20);
+    }
+
     basalt::model::ModelSession& session() { return *sessions_[(size_t) active_]; }
     int active_slot() const { return active_; }
     void set_active(int slot) { active_ = slot; }
@@ -1341,8 +1594,10 @@ private:
     std::vector<uint8_t> pool_ready_;   // per slot: whether it runs in this round (0: it waits for the KV pool)
     basalt::model::LoadedModel& model_;
     std::vector<std::unique_ptr<basalt::model::ModelSession>> sessions_;
+    std::vector<std::vector<PendingPin>> pending_pins_;
     int active_ = 0;
     bool in_window_ = false;   ///< next_batch_window runs: a write from a session in it holds every slot (no window nests)
+    bool pinning_beside_ = false;   ///< save_pin_cells runs beside decoding windows (pool_idle skips evicting idle slots)
 };
 
 class SessionRequest final : public Request {
@@ -1712,17 +1967,15 @@ private:
     }
     void drop_stale_reuse() override { rt_.conversations->drop_reuse_unless(&rt_.session()); }
     Flow restore_pin() override {
-        const basalt::core::PinnedPrefix& pin = rt_.pins.get(pin_hit.index);
-        const int64_t positions = (int64_t) pin.state.ids.size();
-        const bool sized = pin.state.state_a.size() == rt_.running_bytes_at(positions);
-        basalt::model::Result r = sized ? rt_.session().restore_cells(pin.kv, positions)
-                                        : basalt::model::Result{basalt::model::Status::Error, "its running state has another size"};
-        if (r.ok()) r = rt_.restore_running_from(pin.state.state_a, positions);
-        if (r.ok()) r = rt_.session().set_history(pin.state.ids.data(), positions);
-        rt_.conversations->limit_reuse(0);   // a restore replaced this session's former positional state
-        if (!r.ok()) {
-            basalt::log::warn("basalt serve", "prefix pin: restoring %lld tokens failed (%s); reading the prompt from the start",
-                              (long long) positions, r.message.c_str());
+        const basalt::core::PinnedPrefix* pin = rt_.pins.try_get(pin_hit.index);
+        if (pin == nullptr || (int64_t) pin->ids.size() != pin_hit.tokens || pin->cvec != want_cvec ||
+            basalt::core::prefix_pin_match(pin->ids, pin->imgs, ids32, runtime_.req_imgs) != pin_hit.tokens) {
+            pin_hit = rt_.pins.enabled() ? rt_.pins.best(ids32, runtime_.req_imgs, want_cvec)
+                                         : basalt::core::PrefixPinCache::Match{};
+            pin = pin_hit.tokens > 0 ? rt_.pins.try_get(pin_hit.index) : nullptr;
+        }
+        if (pin == nullptr) {
+            basalt::log::warn("basalt serve", "prefix pin: cached pin left RAM before restore; reading the prompt from the start");
             runtime_.live.clear();
             runtime_.live_imgs.clear();
             runtime_.checks.clear();
@@ -1731,14 +1984,32 @@ private:
             from_pin = false;
             return Flow::proceed;
         }
-        runtime_.live = pin.state.ids;
-        runtime_.live_imgs = pin.state.imgs;
+        const int64_t positions = (int64_t) pin->ids.size();
+        const bool sized = pin->state.size() == rt_.running_bytes_at(positions);
+        basalt::model::Result r = sized ? rt_.session().restore_cells(pin->kv, positions)
+                                        : basalt::model::Result{basalt::model::Status::Error, "its running state has another size"};
+        if (r.ok()) r = rt_.restore_running_from(pin->state.data(), pin->state.size(), positions);
+        if (r.ok()) r = rt_.session().set_history(pin->ids.data(), positions);
+        rt_.conversations->limit_reuse(0);   // a restore replaced this session's former positional state
+        if (!r.ok()) {
+            basalt::log::warn("basalt serve", "prefix pin: restoring %lld tokens failed (%s); pin dropped, reading the prompt from the start",
+                              (long long) positions, r.message.c_str());
+            rt_.pins.erase(pin_hit.index);
+            runtime_.live.clear();
+            runtime_.live_imgs.clear();
+            runtime_.checks.clear();
+            resume = 0;
+            from_live = false;
+            from_pin = false;
+            return Flow::proceed;
+        }
+        runtime_.live = pin->ids;
+        runtime_.live_imgs = pin->imgs;
         runtime_.checks.clear();
-        ConvCheckpoint ck = pin.state;
-        ck.source = ConvCheckpoint::kRoot;
-        ck.used = ++runtime_.check_clock;
-        runtime_.checks.push_back(std::move(ck));
-        runtime_.cvec_cached = pin.cvec;
+        // Do not insert the restored pin into runtime_.checks as index 0: it is already held in rt_.pins,
+        // and keeping runtime_.checks empty lets a shorter pin inside the system prompt still record the real
+        // root_at checkpoint at index 0 without taking a PooledAlloc slot.
+        runtime_.cvec_cached = pin->cvec;
         resume = positions;
         from_live = true;
         const double restore_ms = std::chrono::duration<double, std::milli>(Clock::now() - restore_t0).count();
@@ -1748,60 +2019,68 @@ private:
     }
     bool ensure_pin_checkpoint(int64_t pos) override {
         if (pos <= 0 || !rt_.pins.enabled() || rt_.session().running_bytes() == 0) return true;
+        if (saved_pin_states_.find(pos) != saved_pin_states_.end()) return true;
         const std::vector<int32_t> prefix_ids(ids32.begin(), ids32.begin() + pos);
         const std::vector<ImgKey> prefix_imgs = runtime_.imgs_below(runtime_.req_imgs, pos);
         if (rt_.pins.touch(prefix_ids, prefix_imgs, runtime_.cvec_cached)) return true;
-        for (const ConvCheckpoint& c : runtime_.checks)
-            if ((int64_t) c.ids.size() == pos && c.imgs == prefix_imgs) return true;
-        return rt_.checkpoint_at(pos, ConvCheckpoint::kRoot, ids);
+        rt_.ckd_finish();
+        for (const ConvCheckpoint& c : runtime_.checks) {
+            if ((int64_t) c.ids.size() == pos && c.imgs == prefix_imgs) {
+                saved_pin_states_[pos].assign(c.state_a.begin(), c.state_a.end());
+                return true;
+            }
+        }
+        std::vector<uint8_t> state;
+        const basalt::model::Result r = rt_.save_running_now(state, pos);
+        if (!r.ok()) {
+            basalt::log::warn("basalt serve", "prefix pin: running state at token %lld skipped (%s)",
+                              (long long) pos, r.message.c_str());
+            return true;
+        }
+        saved_pin_states_[pos] = std::move(state);
+        return true;
     }
     void capture_pins(const std::vector<int64_t>& positions) override {
-        if (!rt_.pins.enabled() || rt_.session().running_bytes() == 0) return;
-        rt_.ckd_finish();
-        const uint64_t floor = std::max<uint64_t>(basalt::platform::ram_reserve(),
-                                                  runtime_.disk.enabled() ? runtime_.disk_floor : 0);
+        if (!rt_.pins.enabled() || rt_.session().running_bytes() == 0) {
+            saved_pin_states_.clear();
+            return;
+        }
         for (int64_t pos : positions) {
             if (pos <= 0 || pos >= n) continue;
-            const std::vector<int32_t> prefix_ids(ids32.begin(), ids32.begin() + pos);
-            const std::vector<ImgKey> prefix_imgs = runtime_.imgs_below(runtime_.req_imgs, pos);
+            std::vector<int32_t> prefix_ids(ids32.begin(), ids32.begin() + pos);
+            std::vector<ImgKey> prefix_imgs = runtime_.imgs_below(runtime_.req_imgs, pos);
             if (rt_.pins.touch(prefix_ids, prefix_imgs, runtime_.cvec_cached)) continue;
-            const ConvCheckpoint* src = nullptr;
-            if (auto it = saved_pin_ckpts_.find(pos); it != saved_pin_ckpts_.end()) src = &it->second;
-            if (src == nullptr) {
-                for (const ConvCheckpoint& c : runtime_.checks)
-                    if ((int64_t) c.ids.size() == pos && c.imgs == prefix_imgs) { src = &c; break; }
+            std::vector<uint8_t> state;
+            if (auto it = saved_pin_states_.find(pos); it != saved_pin_states_.end()) {
+                state = std::move(it->second);
+            } else {
+                rt_.ckd_finish();
+                for (const ConvCheckpoint& c : runtime_.checks) {
+                    if ((int64_t) c.ids.size() == pos && c.imgs == prefix_imgs) {
+                        state.assign(c.state_a.begin(), c.state_a.end());
+                        break;
+                    }
+                }
             }
-            if (src == nullptr) {
+            if (state.empty()) {
                 basalt::log::warn("basalt serve", "prefix pin: no checkpoint at token %lld (resumed past it); skipped", (long long) pos);
                 continue;
             }
-            const size_t estimate = src->bytes() + rt_.session().cells_bytes(pos);
-            if (floor > 0 && !rt_.capture_admit_shedding(estimate, floor)) {
-                rt_.pins.evict_until_fits([&] {
-                    return basalt::core::conversation_memory_admit(basalt::core::conversation_available_memory(), estimate, floor);
-                });
-                if (!basalt::core::conversation_memory_admit(basalt::core::conversation_available_memory(), estimate, floor)) {
-                    basalt::log::warn("basalt serve", "prefix pin: skipped %lld tokens (%zu MiB do not fit above the %llu MiB RAM floor)",
-                                      (long long) pos, estimate >> 20, (unsigned long long) (floor >> 20));
-                    continue;
-                }
-            }
-            basalt::core::PinnedPrefix pin;
-            pin.state = *src;
-            pin.state.source = ConvCheckpoint::kRoot;
-            pin.cvec = runtime_.cvec_cached;
-            const basalt::model::Result r = rt_.session().save_cells(pin.kv, pos);
-            if (!r.ok()) {
-                basalt::log::warn("basalt serve", "prefix pin: saving cells for %lld tokens failed (%s); skipped",
-                                  (long long) pos, r.message.c_str());
+            const size_t estimate = state.size() + prefix_ids.size() * sizeof(int32_t) +
+                                    prefix_imgs.size() * sizeof(ImgKey) + rt_.session().cells_bytes(pos);
+            if (!rt_.pins.can_fit(estimate)) {
+                basalt::log::warn("basalt serve", "prefix pin: skipped %lld tokens (%zu MiB exceeds the %zu MiB pin budget)",
+                                  (long long) pos, estimate >> 20, rt_.pins.budget() >> 20);
                 continue;
             }
-            const size_t bytes = pin.bytes();
-            rt_.pins.put(std::move(pin));
-            basalt::log::info("basalt serve", "prefix pin: saved %lld tokens (%.1f MiB; pins=%zu/%zu)",
-                              (long long) pos, (double) bytes / 1048576.0, rt_.pins.size(), rt_.pins.capacity());
+            SessionRuntime::PendingPin pp;
+            pp.ids = std::move(prefix_ids);
+            pp.imgs = std::move(prefix_imgs);
+            pp.state = std::move(state);
+            pp.cvec = runtime_.cvec_cached;
+            rt_.queue_pending_pin(rt_.active_slot(), std::move(pp));
         }
-        saved_pin_ckpts_.clear();
+        saved_pin_states_.clear();
     }
     void adopt_checkpoints() override { runtime_.checks = std::move(incoming->checkpoints); }
     bool slot_leave() override { rt_.set_active(0); return true; }
@@ -1850,7 +2129,7 @@ private:
     bool refused_ = false;   // the last window was refused (Status::Refused): the request ends, the engine serves on
     size_t next_block_ = 0;
     double live_ms_ = -1e9;
-    std::map<int64_t, ConvCheckpoint> saved_pin_ckpts_;
+    std::map<int64_t, std::vector<uint8_t>> saved_pin_states_;
 };
 
 Flow SessionRuntime::run_request() {
@@ -1876,6 +2155,7 @@ bool SessionRuntime::swap_out(int b) {
         sl.swap_state.clear();
         return false;
     }
+    flush_pending_pins(b);
     s.kv_trim(0);
     sl.swapped = true;
     ++preempted_total_;
@@ -2365,15 +2645,12 @@ Flow SessionRequest::read_to(int64_t to) {
         if (image && at < to && can_yield && n - 1 - at > kWindowReadMax && yield_requested()) return park_prompt(0);
     }
     if (part_checkpoint(to) &&
-        !rt_.checkpoint_at(to, to == root_at || is_pin_stop(to) ? ConvCheckpoint::kRoot : ConvCheckpoint::kTurnEnd, ids)) {
+        !rt_.checkpoint_at(to, to == root_at ? ConvCheckpoint::kRoot : ConvCheckpoint::kTurnEnd, ids)) {
         std::printf("ERR saving a conversation checkpoint failed: %s\n", runtime_.err.c_str());
         return Flow::error;
     }
-    if (is_pin_stop(to) && rt_.pins.enabled() &&
-        pin_stops.size() + 3 > (size_t) std::max(0, runtime_.o.prompt_cache)) {
-        rt_.ckd_finish();
-        for (const ConvCheckpoint& c : runtime_.checks)
-            if ((int64_t) c.ids.size() == to) { saved_pin_ckpts_[to] = c; break; }
+    if (is_pin_stop(to) && rt_.pins.enabled() && rt_.session().running_bytes() > 0) {
+        (void) ensure_pin_checkpoint(to);
     }
     if (after_image && can_yield && n - 1 - at > kWindowReadMax && !runtime_.halted() && yield_requested()) return park_prompt(0);
     return Flow::proceed;

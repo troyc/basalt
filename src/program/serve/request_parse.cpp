@@ -250,11 +250,19 @@ Flow Request::parse() {
             std::printf("ERR bad pin list: %s\n", pin_err.c_str());
             return Flow::next;
         }
+        if (parsed_pins.size() > basalt::core::kMaxPinsPerRequest) {
+            std::printf("ERR cache_prefix allows at most %zu boundaries per request\n", basalt::core::kMaxPinsPerRequest);
+            return Flow::next;
+        }
         req_pins.insert(req_pins.end(), parsed_pins.begin(), parsed_pins.end());
     }
     if (!req_pins.empty()) {
         std::sort(req_pins.begin(), req_pins.end());
         req_pins.erase(std::unique(req_pins.begin(), req_pins.end()), req_pins.end());
+        if (req_pins.size() > basalt::core::kMaxPinsPerRequest) {
+            std::printf("ERR cache_prefix allows at most %zu boundaries per request\n", basalt::core::kMaxPinsPerRequest);
+            return Flow::next;
+        }
         for (int64_t t : req_pins) {
             if (t < 1 || t >= n) {
                 std::printf("ERR pin_past_end token=%lld prompt=%lld: cache_prefix tokens (%lld) must be less than prompt length (%lld)\n",

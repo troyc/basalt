@@ -74,6 +74,12 @@ void Runtime::take_prompt_ids(const std::string& cmd) {
                 std::fflush(stdout);
                 return;
             }
+            if (p.pins.size() > basalt::core::kMaxPinsPerRequest) {
+                std::printf("PROMPT ERR cache_prefix allows at most %zu boundaries per request\n",
+                            basalt::core::kMaxPinsPerRequest);
+                std::fflush(stdout);
+                return;
+            }
             at = end;
             continue;
         }
@@ -152,7 +158,7 @@ void Runtime::prompt_command(const std::string& cmd) {
     if (pins.enabled()) {
         int64_t pm = 0;
         if (!p.media || p.has_imgs) {
-            pm = pins.best(p.ids, p.imgs, p.cvec).tokens;
+            pm = std::max(pins.best(p.ids, p.imgs, p.cvec).tokens, best_pending_pin_match(p.ids, p.imgs, p.cvec));
         } else {
             // Without resolved image keys, text-only pins before the first media pad token are still valid.
             const int64_t vpad = o.video_pad_id;
@@ -165,7 +171,7 @@ void Runtime::prompt_command(const std::string& cmd) {
             const size_t limit = std::min(first_media + 1, p.ids.size());
             const std::vector<int32_t> pre(p.ids.begin(), p.ids.begin() + (std::ptrdiff_t) limit);
             const std::vector<ImgKey> no_imgs;
-            pm = pins.best(pre, no_imgs, p.cvec).tokens;
+            pm = std::max(pins.best(pre, no_imgs, p.cvec).tokens, best_pending_pin_match(pre, no_imgs, p.cvec));
         }
         if (pm > 0) reply += " pin=" + std::to_string((long long) pm);
     }

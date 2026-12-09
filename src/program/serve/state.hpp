@@ -311,6 +311,32 @@ public:
     bool cvec_cached = true;
     std::optional<basalt::core::ConversationCache> conversations;
     basalt::core::PrefixPinCache pins{0};
+    /// Pure-CPU longest prefix match among deferred pin captures (used by PMATCH without stalling decoding slots).
+    virtual int64_t best_pending_pin_match(const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs,
+                                           bool cvec) const {
+        (void) ids; (void) imgs; (void) cvec;
+        return 0;
+    }
+    /// Materializes deferred pin captures whose KV cells still sit in slot `b`'s VRAM (`b < 0`: every slot).
+    /// With `failed` the batch slots decode beside the copy when they can; `failed` then tells a failed window, which
+    /// ends the request (as write_from_session's).  Without it the copy holds them back.
+    virtual void flush_pending_pins(int b = -1, bool* failed = nullptr) { (void) b; (void) failed; }
+    /// Materializes any deferred pin capture matching (`ids`, `imgs`, `cvec`) before pin lookup; `failed` as above.
+    virtual void flush_matching_pins(const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs, bool cvec,
+                                     bool* failed = nullptr) {
+        (void) ids; (void) imgs; (void) cvec; (void) failed;
+    }
+    /// Materializes any deferred pin on slot `b` whose cells will be overwritten past `kept_prefix` or mismatch;
+    /// `failed` as above.
+    virtual void flush_pending_pins_unless_prefix(int b, const std::vector<int32_t>& ids,
+                                                  const std::vector<ImgKey>& imgs, bool cvec, int64_t kept_prefix,
+                                                  bool* failed = nullptr) {
+        (void) b; (void) ids; (void) imgs; (void) cvec; (void) kept_prefix; (void) failed;
+    }
+    /// Drops deferred pin captures for slot `b` (`b < 0`: every slot) without saving cells.
+    virtual void clear_pending_pins(int b = -1) { (void) b; }
+    /// True when at least one slot has deferred pin captures waiting for idle materialization.
+    virtual bool has_pending_pins() const { return false; }
     // Only the serve thread handles the live model and the recycle pool. The worker publishes storage in its job.
     std::shared_ptr<basalt::core::ConversationPrefault> park_prefault_;
     std::atomic<std::shared_ptr<basalt::core::ConversationPrefault>> park_prefault_job_;

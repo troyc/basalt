@@ -68,10 +68,11 @@ Flow Request::read_prompt() {
     // the retention policy pins (conv_cache.hpp), so the next new chat reads only what comes after it.  Only
     // for a system prompt of --prompt-cache-root tokens or more: a small one is cheaper to read again than the
     // extra part costs.
-    root_at = runtime_.o.prompt_cache > 0 && (read_from == 0 || resumed_from0)
+    root_at = runtime_.o.prompt_cache > 0 && (read_from == 0 || resumed_from0 || from_pin)
                   ? root_boundary(ids, turn_at, runtime_.o.turn_token, runtime_.o.reply_role_token, runtime_.o.prompt_cache_root,
                                   runtime_.o.system_role_token)
                   : -1;
+    if (root_at <= read_from) root_at = -1;
     // A prompt with pictures also stops right after the last picture's rows before the new turn: another question
     // about the same pictures (a new chat, or the turn asked again) then finds them read, in a checkpoint that
     // ends where the question begins.
@@ -89,7 +90,7 @@ Flow Request::read_prompt() {
     }
     // Explicit cache_prefix boundaries requested by the client (skip any that would split an image/video block).
     pin_stops.clear();
-    if (runtime_.o.prompt_cache > 0 && !req_pins.empty()) {
+    if (runtime_.o.prompt_cache > 0 && runtime_.pins.enabled() && !req_pins.empty()) {
         auto is_pad = [&](int64_t id) { return id == runtime_.o.image_pad_id || (runtime_.o.video_pad_id >= 0 && id == runtime_.o.video_pad_id); };
         for (int64_t p : req_pins) {
             if (p <= 0 || p >= n) continue;

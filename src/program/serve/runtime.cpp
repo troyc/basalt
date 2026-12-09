@@ -296,11 +296,20 @@ void Runtime::shed_if_low() {
                               "to disk", parked, freed >> 20, to_disk);
         if (to_disk > 0) report_conversations();   // as above: nothing else carries the disk tier's figures out
     }
-    if (basalt::platform::ram_guard_level() != basalt::platform::RamLevel::Ok && pins.size() > 0) {
-        const size_t n_pins = pins.size();
-        const size_t freed = pins.clear();
-        if (freed > 0)
-            basalt::log::info("basalt serve", "RAM guard: %zu pinned prefixes (%zu MiB) leave RAM", n_pins, freed >> 20);
+    if (basalt::platform::ram_guard_level() != basalt::platform::RamLevel::Ok) {
+        clear_pending_pins(-1);
+        if (pins.size() > 0) {
+            const size_t before_bytes = pins.bytes();
+            const size_t shed = pins.evict_until_fits([&] {
+                basalt::platform::release_free_heap();
+                const uint64_t avail = basalt::platform::available_memory();
+                return guard_floor > 0 && avail >= guard_floor;
+            });
+            const size_t freed = before_bytes - pins.bytes();
+            if (shed > 0)
+                basalt::log::info("basalt serve", "RAM guard: %zu pinned prefix%s (%zu MiB) leave RAM (%zu kept)",
+                                  shed, shed == 1 ? "" : "es", freed >> 20, pins.size());
+        }
     }
     if (const size_t pooled = basalt::core::CheckpointBytes::allocator_type::release_pooled(); pooled > 0)
         basalt::log::info("basalt serve", "RAM guard: freed %zu MiB of checkpoint blocks kept for reuse",

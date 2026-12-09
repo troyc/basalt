@@ -191,8 +191,10 @@ struct CommonOptions {
     /// twice the batch slot count when not set explicitly; 0 turns explicit prefix pinning off.
     int prompt_cache_pins = 16;
     bool prompt_cache_pins_given = false;
+    /// --serve: host RAM budget, in MiB, for explicit prefix pins (0 turns explicit prefix pinning off).
+    int64_t prompt_cache_pins_mib = 4096;
     int resolved_prompt_cache_pins() const {
-        if (prompt_cache <= 0) return 0;
+        if (prompt_cache <= 0 || prompt_cache_pins_mib <= 0) return 0;
         if (prompt_cache_pins_given) return prompt_cache_pins;
         return std::max(prompt_cache_pins, 2 * std::max(0, batch));
     }

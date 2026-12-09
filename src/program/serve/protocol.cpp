@@ -407,6 +407,11 @@ int Runtime::init_protocol() {
                     return true;
                 }
                 pin_bytes.push_back((size_t) b);
+                if (pin_bytes.size() > basalt::core::kMaxPinsPerRequest) {
+                    line_out = "ERR_GENT cache_prefix allows at most " + std::to_string(basalt::core::kMaxPinsPerRequest) +
+                               " boundaries per request";
+                    return true;
+                }
                 p = (size_t) (e - pin_byte_text.c_str());
                 if (p < pin_byte_text.size() && pin_byte_text[p] == ',') ++p;
             }
@@ -420,6 +425,11 @@ int Runtime::init_protocol() {
                     return true;
                 }
                 pin_toks.push_back((int64_t) t);
+                if (pin_bytes.size() + pin_toks.size() > basalt::core::kMaxPinsPerRequest) {
+                    line_out = "ERR_GENT cache_prefix allows at most " + std::to_string(basalt::core::kMaxPinsPerRequest) +
+                               " boundaries per request";
+                    return true;
+                }
                 p = (size_t) (e - pin_tok_text.c_str());
                 if (p < pin_tok_text.size() && pin_tok_text[p] == ',') ++p;
             }

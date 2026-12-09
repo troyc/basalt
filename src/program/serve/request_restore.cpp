@@ -48,6 +48,11 @@ void Request::respell_prompt() {
     const int64_t ctx = runtime_.admit_slot >= 0 ? runtime_.slot_context(runtime_.admit_slot) : runtime_.o.max_context;
     if (!respell_fits(grown, n, runtime_.admit_slot >= 0 ? runtime_.admit_max_new : (long long) max_new, ctx)) return;
     const int64_t from = std::mismatch(best->begin(), best->begin() + std::min<int64_t>((int64_t) best->size(), n), ids32.begin()).first - best->begin();
+    // Skip respell if an explicit pin sits at or past the divergence: respelling shifts token offsets and would
+    // record non-canonical token ids that later fresh-tokenized requests cannot match.
+    if (runtime_.pins.enabled() &&
+        std::any_of(req_pins.begin(), req_pins.end(), [from](int64_t p) { return p > from; }))
+        return;
     splice_held(best->data(), meet, ids32.data(), n, ids);
     ids32 = std::vector<int32_t>(ids.begin(), ids.end());
     runtime_.cur = ids;
@@ -179,6 +184,14 @@ Flow Request::restore() {
     slot_ck = from.at;
     slot_chain = from.chain;
     parked = runtime_.conversations->best(ids32, runtime_.req_imgs, want_cvec);
+    if (runtime_.o.prompt_cache > 0 && runtime_.pins.enabled()) {
+        bool pin_failed = false;   // a window beside the copy failed: the request ends, as beside a prompt read
+        runtime_.flush_matching_pins(ids32, runtime_.req_imgs, want_cvec, &pin_failed);
+        if (pin_failed) {
+            std::printf("ERR %s\n", runtime_.err.c_str());
+            return Flow::error;
+        }
+    }
     pin_hit = runtime_.o.prompt_cache > 0 && runtime_.pins.enabled()
                   ? runtime_.pins.best(ids32, runtime_.req_imgs, want_cvec)
                   : basalt::core::PrefixPinCache::Match{};
@@ -208,6 +221,19 @@ Flow Request::restore() {
     if (ram_at_start == basalt::platform::RamLevel::Ok) runtime_.ram_low_steady = false;
     if (!runtime_.batch_on() && ram_at_start != basalt::platform::RamLevel::Ok) {
         runtime_.shed_if_low();
+        // shed_if_low() may have cleared pins (and moved parked conversations to disk): re-resolve pin_hit/from_pin.
+        if (from_pin) {
+            pin_hit = runtime_.o.prompt_cache > 0 && runtime_.pins.enabled()
+                          ? runtime_.pins.best(ids32, runtime_.req_imgs, want_cvec)
+                          : basalt::core::PrefixPinCache::Match{};
+            if (pin_hit.tokens <= vram_best) {
+                from_pin = false;
+                if (runtime_.disk.enabled()) {
+                    on_disk = runtime_.disk.best(ids32.data(), ids32.size(), runtime_.req_imgs, want_cvec);
+                    from_disk = !incoming && on_disk.tokens > vram_best;
+                }
+            }
+        }
         if (runtime_.ram_low_steady) {
             uint64_t avail = 0, floor = 0;
             (void) basalt::platform::ram_guard_level(&avail, &floor);
@@ -322,6 +348,9 @@ Flow Request::restore() {
         }
         if (!incoming) {   // not read: fall back to a pin or the RAM tier's match, when the shed left one
             const auto again = runtime_.conversations->best(ids32, runtime_.req_imgs, want_cvec);
+            pin_hit = runtime_.o.prompt_cache > 0 && runtime_.pins.enabled()
+                          ? runtime_.pins.best(ids32, runtime_.req_imgs, want_cvec)
+                          : basalt::core::PrefixPinCache::Match{};
             if (pin_hit.tokens > vram_best && pin_hit.tokens >= again.tokens) {
                 from_pin = true;
             } else if (again.tokens > vram_best) {
@@ -343,6 +372,18 @@ Flow Request::restore() {
     // Reject the entire image before parking/overwriting the outgoing
     // state. Invalid entries can safely fall back to its existing prefix.
     validate_incoming();
+    // Materialize any deferred pin capture on this slot before its KV cells are overwritten or reset.
+    {
+        const int64_t kept_for_pins =
+            (incoming || from_pin || slot_source >= 0 || want_cvec != runtime_.cvec_cached) ? 0 : resume;
+        bool pin_failed = false;
+        runtime_.flush_pending_pins_unless_prefix(own_slot < 0 ? 0 : own_slot, ids32, runtime_.req_imgs,
+                                                  want_cvec, kept_for_pins, &pin_failed);
+        if (pin_failed) {
+            std::printf("ERR %s\n", runtime_.err.c_str());
+            return Flow::error;
+        }
+    }
     // Preserve the outgoing branch before any checkpoint rewind, reset,
     // or incoming restore overwrites the positional state it requires.
     if (const Flow flow = make_room(); flow != Flow::proceed) return flow;
@@ -497,6 +538,12 @@ Flow Request::restore() {
         }
     }
     if (resume == 0) {
+        bool pin_failed = false;
+        runtime_.flush_pending_pins(own_slot < 0 ? 0 : own_slot, &pin_failed);
+        if (pin_failed) {
+            std::printf("ERR %s\n", runtime_.err.c_str());
+            return Flow::error;
+        }
         if (!session_reset()) return Flow::error;
         runtime_.checks.clear();
     }
