@@ -3158,6 +3158,23 @@ class ThinkingBudget(unittest.TestCase):
         self.assertEqual((msg["reasoning_content"], msg["content"]), (ThinkingEngine.THOUGHT, ThinkingEngine.ANSWER))
         self.assert_one_reply()
 
+    def test_openai_reports_reasoning_tokens(self):
+        want = len(ThinkingEngine.THOUGHT + "</think>")
+        code, b = self.openai()
+        self.assertEqual(code, 200, b)
+        self.assertEqual(b["usage"]["completion_tokens_details"]["reasoning_tokens"], want)
+
+        code, raw = self.openai(stream=True, stream_options={"include_usage": True})
+        self.assertEqual(code, 200, raw)
+        chunks = [json.loads(line[6:]) for line in raw.splitlines()
+                  if line.startswith("data: ") and line != "data: [DONE]"]
+        self.assertEqual(chunks[-1]["choices"], [])
+        self.assertEqual(chunks[-1]["usage"]["completion_tokens_details"]["reasoning_tokens"], want)
+
+        code, b = self.openai(chat_template_kwargs={"enable_thinking": False})
+        self.assertEqual(code, 200, b)
+        self.assertEqual(b["usage"]["completion_tokens_details"]["reasoning_tokens"], 0)
+
     def assert_one_reply(self):
         """Every pass after the first (the first stops at the thinking budget) extends the one before with exactly what
         it wrote: nothing inserted, so the reply is the one a single pass gives."""
