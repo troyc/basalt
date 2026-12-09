@@ -99,6 +99,12 @@ def checked_cache_prefix(req: dict, messages: list[dict], index_map: list[int] |
     raise ValueError(f"{REQUEST_KEY}: expected an object or a list of objects")
 
 
+def token_boundaries(specs: list[dict]) -> list[int]:
+    """The `{"tokens": N}` boundaries of checked specs, ascending: they count tokens of the prompt as sent, so they
+    need no rendering and move with nothing."""
+    return sorted({int(spec["tokens"]) for spec in specs if "tokens" in spec})
+
+
 def common_prefix_len(a: str, b: str) -> int:
     """Length in characters of the longest common prefix of `a` and `b`."""
     lim = min(len(a), len(b))

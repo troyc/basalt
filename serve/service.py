@@ -14,7 +14,7 @@ from typing import Iterator
 from serve.engine.errors import EngineDied, EngineError, EngineSilent, EngineStartError, EngineStarting, EngineStuck, GpuBusy, ModelBusy, WakeBlocked
 from serve.engine.console import engine_facts, hardware_view
 from serve.engine.mock import Engine
-from serve.api.cache_prefix import PINS_KEY, common_prefix_len, make_sentinel, splice_message_sentinel
+from serve.api.cache_prefix import PINS_KEY, common_prefix_len, make_sentinel, splice_message_sentinel, token_boundaries
 from serve.api.grammar import GPROMPT_KEY, REQUEST_KEY as GRAMMAR_KEY
 from serve.api.logit_bias import REQUEST_KEY as BIAS_KEY
 from serve.frontend import (LITERAL_TAGS, ChatTemplate, Event, effort_kwargs, ends_in_a_quote, forced_call,
@@ -1327,10 +1327,13 @@ class Service:
             kwargs = dict(kwargs, reasoning_effort=self.dialect.effort_level(kwargs["reasoning_effort"]))
         return self.dialect.template_kwargs(kwargs)
 
-    def render_prompt(self, messages, tools, kwargs, add_generation_prompt: bool = True) -> str:
+    def render_prompt(self, messages, tools, kwargs, add_generation_prompt: bool | None = None) -> str:
         """Render the template. With `effort_end`, a non-default effort is rendered as the default up to the answer
-        (same prefix, cache kept) and follows as a short system turn right before it."""
-        kwargs = self.template_args(kwargs)
+        (same prefix, cache kept) and follows as a short system turn right before it. `add_generation_prompt`, when
+        given, wins over the kwargs' own (by default the prompt ends where the answer begins)."""
+        kwargs = dict(self.template_args(kwargs))
+        own = kwargs.pop("add_generation_prompt", True)
+        add_generation_prompt = own if add_generation_prompt is None else add_generation_prompt
         effort = kwargs.get("reasoning_effort")
         off = kwargs.get("enable_thinking") is False
         if not self.effort_end or not self.dialect.effort_turn or (not off and effort in (None, "", "xhigh", "high")):
@@ -1346,16 +1349,18 @@ class Service:
         tail = "" if off else self.dialect.effort_turn.format(EFFORT_TEXT.get(effort, EFFORT_TEXT["medium"]))
         return history + tail + full[len(mine):]
 
-    def render_text(self, messages, tools, kwargs, add_generation_prompt: bool = True) -> tuple[str, list, list]:
+    def render_text(self, messages, tools, kwargs, add_generation_prompt: bool | None = None) -> tuple[str, list, list]:
         """(prompt, plain, cuts): the rendered prompt, the character spans in it where special-token text stays plain
         text, and the offsets where tokenizing starts afresh. A template of segments (a model's own encoder) says both:
         its data segments are text, and each segment is tokenized on its own as the model's tokenizer does. Otherwise
         think tags and control-token text inside messages are text, only the template's own are special, and the
-        prompt is tokenized whole."""
+        prompt is tokenized whole. `add_generation_prompt` as render_prompt's."""
         segmented = getattr(self.template, "render_spans", None)
         if segmented is not None:
-            return segmented(messages, tools=tools, add_generation_prompt=add_generation_prompt,
-                             **self.template_args(kwargs))
+            args = self.template_args(kwargs)
+            if add_generation_prompt is not None:
+                args = {**args, "add_generation_prompt": add_generation_prompt}
+            return segmented(messages, tools=tools, **args)
         marked, marked_tools, changed = mark_think_literals(messages, tools, self.literals)
         prompt = self.render_prompt(marked, marked_tools, kwargs, add_generation_prompt=add_generation_prompt)
         if not changed:
@@ -1366,14 +1371,11 @@ class Service:
                              cache_prefix: list[dict]) -> tuple[list[int], list[int]]:
         """Resolve validated `cache_prefix` specs into `(pin_chars, pin_tokens)` in `full_text`."""
         pin_chars: list[int] = []
-        pin_tokens: list[int] = []
         seen_messages: set[int] = set()
         msg_char_specs: list[tuple[int, int]] = []
         seen_msg_chars: set[tuple[int, int]] = set()
         for spec in cache_prefix:
-            if "tokens" in spec:
-                pin_tokens.append(int(spec["tokens"]))
-            elif "messages" in spec:
+            if "messages" in spec:
                 k = int(spec["messages"])
                 if k in seen_messages:
                     continue
@@ -1459,7 +1461,7 @@ class Service:
             if not batch_ok:
                 for idx, chars in msg_char_specs:
                     _resolve_one_msg_char(idx, chars)
-        return sorted(set(pin_chars)), sorted(set(pin_tokens))
+        return sorted(set(pin_chars)), token_boundaries(cache_prefix)
 
     def thinking_on(self, kwargs: dict) -> bool:
         """Whether the reply may open a thinking block. A request's thinking off bans it, except on a template with
@@ -1483,17 +1485,22 @@ class Service:
             return kwargs
         return {**kwargs, **effort_kwargs(self.reasoning_effort)}
 
-    def encode_prompt(self, messages, tools, kwargs, videos=None) -> list[int]:
+    def encode_prompt(self, messages, tools, kwargs, videos=None, cache_prefix=None,
+                      out_pins: list | None = None) -> list[int]:
         """The rendered, tokenized prompt (see render_text). `videos`: the text standing for each video in prompt order,
         put in place of the template's marker before the prompt is tokenized, so its timestamps are tokenized with the
-        text around them as the reference processor's are."""
+        text around them as the reference processor's are. `cache_prefix` (checked specs): `out_pins` gets the token
+        offsets in the returned ids where its message and character boundaries fall (its token boundaries count the
+        prompt as sent, which only the caller knows)."""
         kwargs = self.thinking_kwargs(kwargs)
         prompt, plain, cuts = self.render_text(messages, tools, kwargs)
+        pin_chars = self.resolve_cache_prefix(messages, tools, kwargs, prompt, cache_prefix)[0] if cache_prefix else []
         if videos is not None:
-            prompt, plain, cuts = self._splice_videos(prompt, plain, cuts, videos)
-        if not plain and not cuts:
-            return self.tok.encode(prompt, parse_special=True)
-        return self.tok.encode(prompt, parse_special=True, plain=plain, cuts=cuts)
+            prompt, plain, cuts = self._splice_videos(prompt, plain, cuts, videos, out_pins=pin_chars)
+        text = PromptText(self.tok, prompt, plain, cuts=cuts, pin_chars=pin_chars)
+        if out_pins is not None:
+            out_pins[:] = text.resolved_pins()
+        return text.ids()
 
     def _splice_videos(self, prompt: str, plain: list, cuts: list, videos: list[str],
                        out_pins: list[int] | None = None) -> tuple[str, list, list]:
@@ -1615,27 +1622,23 @@ class Service:
             results = self._encode_media(media, images, videos, image_access)
             # each video's marker becomes its groups' text before the prompt is tokenized
             spliced = [self.dialect.video_text(r.times, r.rows) for r in results if not isinstance(r, int)] if videos else None
-        prompt_str, plain, cuts = self.render_text(messages, tools, kwargs)
-        pin_chars, pin_tokens = self.resolve_cache_prefix(messages, tools, kwargs, prompt_str, cache_prefix) if cache_prefix else ([], [])
-        if spliced is not None:
-            prompt_str, plain, cuts = self._splice_videos(prompt_str, plain, cuts, spliced, out_pins=pin_chars)
-        tail = self.dialect.nothink_lead + force if force and kwargs.get("enable_thinking", True) is False else ""
-        helper = PromptText(self.tok, prompt_str + tail, plain, tail, cuts=cuts, pin_chars=pin_chars)
-        ids = helper.ids()
-        img_offsets: list[int] | None = [] if (images and pin_chars) else None
+        text_pins: list[int] = []   # where the message and character boundaries fall, before the images expand
+        ids = self.encode_prompt(messages, tools, kwargs, spliced, cache_prefix=cache_prefix, out_pins=text_pins)
+        if force and kwargs.get("enable_thinking", True) is False:
+            ids = ids + self.tok.encode(self.dialect.nothink_lead + force, parse_special=True)
+        img_offsets: list[int] | None = [] if (images and text_pins) else None
         if images:
             ids = self._expand_images(ids, [r for r in results if isinstance(r, int)], out_offsets=img_offsets)
         if cache_prefix:
             resolved = []
-            for t in pin_tokens:
+            for t in token_boundaries(cache_prefix):
                 if t >= len(ids):
                     raise ValueError(f"cache_prefix.tokens ({t}) must be less than prompt length ({len(ids)})")
                 resolved.append(t)
-            if pin_chars:
-                for p in helper.resolved_pins():
-                    mapped = img_offsets[p] if img_offsets is not None and 0 <= p < len(img_offsets) else p
-                    if 0 < mapped < len(ids):
-                        resolved.append(mapped)
+            for p in text_pins:
+                mapped = img_offsets[p] if img_offsets is not None and 0 <= p < len(img_offsets) else p
+                if 0 < mapped < len(ids):
+                    resolved.append(mapped)
             if out_pins is not None:
                 out_pins[:] = sorted(set(resolved))
         return self._fit(ids, kwargs, max_new)
