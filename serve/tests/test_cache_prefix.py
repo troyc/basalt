@@ -18,7 +18,9 @@ from http.server import ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
 
-from serve.api.cache_prefix import PINS_KEY, checked_cache_prefix, common_prefix_len, splice_message_sentinel
+from serve.api.cache_prefix import (
+    MAX_PINS_PER_REQUEST, PINS_KEY, checked_cache_prefix, common_prefix_len, splice_message_sentinel,
+)
 from serve.engine.mock import MockEngine
 from serve.engine.process import ProcessEngine
 from serve.frontend import ChatTemplate, TextParts, openai_to_messages
@@ -951,6 +953,190 @@ class TestMultimodalPinSlotRouting(unittest.TestCase):
         self.assertEqual(runs[2]["slot"], runs[0]["slot"])
         self.assertGreater(runs[2]["reused"] / runs[2]["prompt"], 0.98)
         self.assertEqual(r_a2["usage"]["prompt_tokens_details"]["cached_tokens"], runs[2]["reused"])
+
+
+class CachePrefixReviewFixesTest(unittest.TestCase):
+    """Regression tests for review findings 2, 3, 5, 14, and 15."""
+
+    def test_max_pins_per_request_cap(self):
+        msgs = [{"role": "user", "content": "hello world"}]
+        ok_list = [{"tokens": i + 1} for i in range(MAX_PINS_PER_REQUEST)]
+        self.assertEqual(len(checked_cache_prefix({"cache_prefix": ok_list}, msgs)), MAX_PINS_PER_REQUEST)
+        too_many = [{"tokens": i + 1} for i in range(MAX_PINS_PER_REQUEST + 1)]
+        with self.assertRaisesRegex(ValueError, "at most"):
+            checked_cache_prefix({"cache_prefix": too_many}, msgs)
+
+    def test_video_splicing_shifts_pin_chars(self):
+        tok = _WordTok()
+        eng = _RecordingEngine(tok)
+        eng.max_context = 4096
+        with tempfile.TemporaryDirectory() as td:
+            class _VideoVision(_FakeVision):
+                def video_state(self):
+                    return "on ffmpeg"
+
+                def read_video(self, src, access):
+                    return b"FAKEVIDEO"
+
+                def encode_media(self, jobs):
+                    p = self.dir / "vid.emb"
+                    p.write_bytes(b"EVS1")
+                    res = types.SimpleNamespace(times=[0.0, 2.0], rows=4)
+                    return str(p), [res]
+
+            vis = _VideoVision(Path(td), img_tokens=4)
+            svc = Service(eng, tok, Qwen4Template(), dialect=Qwen4(), vision=vis)
+            msgs, _, _ = openai_to_messages({"messages": [
+                {"role": "system", "content": "System instructions."},
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "video_url", "video_url": {"url": "data:video/mp4;base64,QUFB"}},
+                        {"type": "text", "text": "What happens in the video?"},
+                    ],
+                },
+                {"role": "assistant", "content": "A dog jumps."},
+                {"role": "user", "content": "Describe frame 2."},
+            ]})
+            pins: list[int] = []
+            ids, _, _ = svc.prepare(
+                msgs, None, {"enable_thinking": False}, max_new=16,
+                cache_prefix=[{"messages": 1}, {"messages": 2}, {"messages": 3}], out_pins=pins,
+            )
+            self.assertEqual(len(pins), 3)
+            # Pin after message 2 must sit past the spliced video timestamps and user question, before assistant reply.
+            prefix2 = tok.decode(ids[:pins[1]])
+            self.assertIn("What happens in the video?", prefix2)
+            self.assertNotIn("A dog jumps.", prefix2)
+            # Pin after message 3 includes assistant reply and excludes the final user turn.
+            prefix3 = tok.decode(ids[:pins[2]])
+            self.assertIn("A dog jumps.", prefix3)
+            self.assertNotIn("Describe frame 2.", prefix3)
+
+    def test_process_engine_preserves_pins_when_resolving_prompt_text(self):
+        tok = _WordTok()
+        svc = Service(_RecordingEngine(tok), tok, Qwen4Template(), dialect=Qwen4())
+        msgs = [
+            {"role": "system", "content": "Shared system prefix."},
+            {"role": "user", "content": "Hello there."},
+        ]
+        prompt_str, plain, cuts = svc.render_text(msgs, None, {"enable_thinking": False})
+        pin_chars, _ = svc.resolve_cache_prefix(msgs, None, {"enable_thinking": False}, prompt_str, [{"messages": 1}])
+        pt = PromptText(tok, prompt_str, plain, cuts=cuts, pin_chars=pin_chars)
+
+        pe = object.__new__(ProcessEngine)
+        pe.info = {"text_prompt": 0}
+        pe.batch = 0
+        pe.max_context = 4096
+        pe.silence_s = 0
+        pe.can_stop = False
+        pe.last = None
+        pe.progress = None
+        pe.prefill_tok_s_mean = None
+        pe.alive = lambda: True
+        pe._reset_read = lambda: None
+        pe.lines = queue.Queue()
+        pe.lines.put("T 1")
+        pe.lines.put("DONE 1 10 1.0 1.0 stop 0 0 0")
+        written = io.StringIO()
+        pe.proc = types.SimpleNamespace(stdin=written)
+
+        out = list(pe._generate_once(pt, 8, {}, threading.Event(), None, None, None, False))
+        self.assertEqual(out, [1])
+        sent = written.getvalue()
+        self.assertTrue(sent.startswith("GEN "))
+        self.assertIn(f" pin={pt.resolved_pins()[0]} ", sent)
+
+        # Out-of-range token pin raises ValueError (HTTP 400) when resolving PromptText to ids.
+        bad_pt = PromptText(tok, prompt_str, plain, cuts=cuts, pin_tokens=[99999])
+        with self.assertRaisesRegex(ValueError, "cache_prefix.tokens"):
+            list(pe._generate_once(bad_pt, 8, {}, threading.Event(), None, None, None, False))
+
+    def test_service_run_forced_call_with_grammar_preserves_pins(self):
+        tok = _WordTok()
+        eng = _RecordingEngine(tok)
+        eng.max_context = 4096
+        svc = Service(eng, tok, ChatTemplate(SIMPLE_TEMPLATE))
+        msgs = [
+            {"role": "system", "content": "Shared tools system."},
+            {"role": "user", "content": "Call foo."},
+        ]
+        tools = [{"name": "foo", "description": "d", "parameters": {"type": "object", "properties": {}}}]
+        prompt, thinking, max_new = svc.prepare(
+            msgs, tools, {"enable_thinking": False}, max_new=16,
+            force="<tool_call>\n<function=foo>", cache_prefix=[{"messages": 1}],
+        )
+        self.assertIsInstance(prompt, PromptText)
+        sampling = {"_grammar": {"kind": "json"}}
+        events = list(svc.run(prompt, thinking, tools, max_new, sampling, threading.Event(),
+                              force="<tool_call>\n<function=foo>"))
+        self.assertTrue(events)
+        self.assertEqual(len(eng.seen), 1)
+        sent_ids, sent_sampling = eng.seen[0]
+        self.assertIsInstance(sent_ids, list)
+        self.assertEqual(sent_sampling.get(PINS_KEY), prompt.resolved_pins())
+
+    def test_message_index_maps_across_reordered_tool_results(self):
+        req = {
+            "messages": [
+                {"role": "user", "content": "Run two tools."},
+                {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {"id": "call_a", "type": "function", "function": {"name": "a", "arguments": "{}"}},
+                        {"id": "call_b", "type": "function", "function": {"name": "b", "arguments": "{}"}},
+                    ],
+                },
+                # Client sends call_b first (index 2), call_a second (index 3); normalization swaps them.
+                {"role": "tool", "tool_call_id": "call_b", "content": "LONG_RESULT_FOR_B_0123456789"},
+                {"role": "tool", "tool_call_id": "call_a", "content": "SHORT_A"},
+            ],
+            "cache_prefix": {"message": 2, "chars": 15},
+        }
+        index_map: list[int] = []
+        messages, _, _ = openai_to_messages(req, index_map=index_map)
+        # Client index 2 (call_b) moved to normalized index 3; client index 3 (call_a) moved to normalized index 2.
+        self.assertEqual(index_map, [0, 1, 3, 2])
+        self.assertEqual(messages[3]["content"], "LONG_RESULT_FOR_B_0123456789")
+        specs = checked_cache_prefix(req, messages, index_map=index_map)
+        self.assertEqual(specs, [{"message": 3, "chars": 15}])
+
+        # Chars past client index 3 ("SHORT_A", len 7) must fail citing client message 3.
+        bad_req = {**req, "cache_prefix": {"message": 3, "chars": 15}}
+        with self.assertRaisesRegex(ValueError, "message 3"):
+            checked_cache_prefix(bad_req, messages, index_map=index_map)
+
+    def test_batch_message_char_sentinels_single_render(self):
+        tok = _WordTok()
+        svc = Service(_RecordingEngine(tok), tok, Qwen4Template(), dialect=Qwen4())
+        msgs = [
+            {"role": "system", "content": "ALPHA_BLOCK_1111 BETA_BLOCK_2222"},
+            {"role": "user", "content": "GAMMA_BLOCK_3333 DELTA_BLOCK_4444"},
+        ]
+        full_text, _, _ = svc.render_text(msgs, None, {"enable_thinking": False})
+        specs = [
+            {"message": 0, "chars": len("ALPHA_BLOCK_1111")},
+            {"message": 0, "chars": len("ALPHA_BLOCK_1111 BETA_BLOCK_2222")},
+            {"message": 1, "chars": len("GAMMA_BLOCK_3333")},
+            {"message": 1, "chars": len("GAMMA_BLOCK_3333")},  # duplicate
+        ]
+        render_calls = 0
+        orig_render = svc.render_text
+
+        def counted_render(*args, **kwargs):
+            nonlocal render_calls
+            render_calls += 1
+            return orig_render(*args, **kwargs)
+
+        svc.render_text = counted_render
+        pin_chars, pin_tokens = svc.resolve_cache_prefix(msgs, None, {"enable_thinking": False}, full_text, specs)
+        self.assertEqual(render_calls, 1)
+        self.assertEqual(pin_tokens, [])
+        self.assertEqual(len(pin_chars), 3)
+        self.assertTrue(full_text[:pin_chars[0]].endswith("ALPHA_BLOCK_1111"))
+        self.assertTrue(full_text[:pin_chars[1]].endswith("BETA_BLOCK_2222"))
+        self.assertTrue(full_text[:pin_chars[2]].endswith("GAMMA_BLOCK_3333"))
 
 
 if __name__ == "__main__":

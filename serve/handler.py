@@ -1068,7 +1068,8 @@ def make_handler(target: Service | Router):
                                                   "and /v1/messages"}})
 
         def _openai(self, req):
-            messages, tools, kw = openai_to_messages(req)
+            msg_index_map: list[int] = []
+            messages, tools, kw = openai_to_messages(req, index_map=msg_index_map)
             tools, force = forced_call(req.get("tool_choice"), tools, self.svc.dialect.forced_opening)   # a bad choice is a 400 before streaming
             check_format(req.get("response_format"))
             self.svc.require_grammar(req.get("response_format"))
@@ -1077,7 +1078,7 @@ def make_handler(target: Service | Router):
             include_usage = checked_stream_options(req)       # and a stream_options that is not an object
             self.svc.require_more_samplers(req)              # likewise a sampler the server was not started for
             checked_return_progress(req)                      # and a return_progress that is not a boolean
-            cache_prefix = checked_cache_prefix(req, messages)  # and a malformed cache_prefix is a 400 before streaming
+            cache_prefix = checked_cache_prefix(req, messages, index_map=msg_index_map)  # and a malformed cache_prefix is a 400 before streaming
             max_new = _checked_max_tokens(req, "max_completion_tokens", "max_tokens")   # 0/-1: the rest of the context
             req[GRAMMAR_KEY] = self._explicit_grammar(req, self.svc.grammar_for(
                 tools, req.get("tool_choice"), req.get("tools"), req.get("response_format")))

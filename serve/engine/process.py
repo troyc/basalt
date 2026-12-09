@@ -274,7 +274,7 @@ FATAL_PREFIXES = ("ERR verify: timed out at layer ", "ERR verify batch: timed ou
                   "ERR verify: an earlier window never finished", "ERR verify batch: an earlier window never finished")
 # Engine ERR texts that are the request's fault (a 400); any other ERR of a request is an engine failure (a 500).
 REQUEST_ERRS = ("prompt (", "bad request:", "sampling ", "logit_bias:", "grammar:", "ppl:",
-                "cache_prefix ",
+                "cache_prefix ", "bad pin list:",
                 "a token id is outside the vocabulary", "this engine was started without --vision",
                 "the prompt cannot end in an image")
 
@@ -2206,6 +2206,10 @@ class ProcessEngine:
         text = ids if isinstance(ids, PromptText) else None
         if text is not None and (embeddings or not self.info.get("text_prompt")):
             ids, max_new = text.resolve(int(max_new), self.max_context)    # this engine takes ids
+            if text.pin_chars or text.pin_tokens:
+                resolved_pins = text.resolved_pins()
+                if resolved_pins:
+                    sampling = {**(sampling or {}), PINS_KEY: resolved_pins}
             text = None
         if getattr(self, "batch", 0):
             yield from self.generate_batched(ids, max_new, sampling, cancel, embeddings, session, stop_soon,

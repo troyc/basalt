@@ -14,7 +14,7 @@ from typing import Iterator
 from serve.engine.errors import EngineDied, EngineError, EngineSilent, EngineStartError, EngineStarting, EngineStuck, GpuBusy, ModelBusy, WakeBlocked
 from serve.engine.console import engine_facts, hardware_view
 from serve.engine.mock import Engine
-from serve.api.cache_prefix import common_prefix_len, make_sentinel, splice_message_sentinel
+from serve.api.cache_prefix import PINS_KEY, common_prefix_len, make_sentinel, splice_message_sentinel
 from serve.api.grammar import GPROMPT_KEY, REQUEST_KEY as GRAMMAR_KEY
 from serve.api.logit_bias import REQUEST_KEY as BIAS_KEY
 from serve.frontend import (LITERAL_TAGS, ChatTemplate, Event, effort_kwargs, ends_in_a_quote, forced_call,
@@ -1367,11 +1367,17 @@ class Service:
         """Resolve validated `cache_prefix` specs into `(pin_chars, pin_tokens)` in `full_text`."""
         pin_chars: list[int] = []
         pin_tokens: list[int] = []
+        seen_messages: set[int] = set()
+        msg_char_specs: list[tuple[int, int]] = []
+        seen_msg_chars: set[tuple[int, int]] = set()
         for spec in cache_prefix:
             if "tokens" in spec:
                 pin_tokens.append(int(spec["tokens"]))
             elif "messages" in spec:
                 k = int(spec["messages"])
+                if k in seen_messages:
+                    continue
+                seen_messages.add(k)
                 try:
                     prefix_text, _, _ = self.render_text(messages[:k], tools, kwargs, add_generation_prompt=False)
                 except Exception as e:
@@ -1394,21 +1400,65 @@ class Service:
                     print(f"[server] warning: cache_prefix messages={k} landed at prompt edge ({pos}/{len(full_text)} chars); skipped",
                           flush=True)
             elif "message" in spec:
-                idx, chars = int(spec["message"]), int(spec["chars"])
-                sentinel = make_sentinel(full_text)
-                try:
-                    marked_msgs = splice_message_sentinel(messages, idx, chars, sentinel)
-                    marked_text, _, _ = self.render_text(marked_msgs, tools, kwargs)
-                except Exception as e:
-                    print(f"[server] warning: cache_prefix message={idx} chars={chars} could not be rendered ({e}); skipped",
-                          flush=True)
-                    continue
-                pos = marked_text.find(sentinel)
-                if 0 < pos < len(full_text) and marked_text[:pos] + marked_text[pos + len(sentinel):] == full_text:
-                    pin_chars.append(pos)
-                else:
-                    print(f"[server] warning: cache_prefix message={idx} chars={chars} could not be located cleanly in "
-                          f"the rendered prompt; skipped", flush=True)
+                pair = (int(spec["message"]), int(spec["chars"]))
+                if pair not in seen_msg_chars:
+                    seen_msg_chars.add(pair)
+                    msg_char_specs.append(pair)
+
+        def _resolve_one_msg_char(idx: int, chars: int) -> None:
+            sentinel = make_sentinel(full_text)
+            try:
+                marked_msgs = splice_message_sentinel(messages, idx, chars, sentinel)
+                marked_text, _, _ = self.render_text(marked_msgs, tools, kwargs)
+            except Exception as e:
+                print(f"[server] warning: cache_prefix message={idx} chars={chars} could not be rendered ({e}); skipped",
+                      flush=True)
+                return
+            pos = marked_text.find(sentinel)
+            if 0 < pos < len(full_text) and marked_text[:pos] + marked_text[pos + len(sentinel):] == full_text:
+                pin_chars.append(pos)
+            else:
+                print(f"[server] warning: cache_prefix message={idx} chars={chars} could not be located cleanly in "
+                      f"the rendered prompt; skipped", flush=True)
+
+        if len(msg_char_specs) == 1:
+            _resolve_one_msg_char(*msg_char_specs[0])
+        elif len(msg_char_specs) > 1:
+            # Resolve multiple message/chars boundaries in one template render by splicing unique sentinels
+            # in descending character offset order per message; fall back individually if any sentinel is altered.
+            sentinels = [(idx, chars, make_sentinel(full_text)) for idx, chars in msg_char_specs]
+            marked_msgs = messages
+            for idx, chars, sentinel in sorted(sentinels, key=lambda x: (x[0], -x[1])):
+                marked_msgs = splice_message_sentinel(marked_msgs, idx, chars, sentinel)
+            batch_ok = False
+            try:
+                marked_text, _, _ = self.render_text(marked_msgs, tools, kwargs)
+                located = [(marked_text.find(s), s, idx, chars) for idx, chars, s in sentinels]
+                if all(p >= 0 for p, _, _, _ in located):
+                    located.sort(key=lambda x: x[0])
+                    stripped_parts = []
+                    cursor = 0
+                    removed = 0
+                    resolved_positions = []
+                    for p, s, _, _ in located:
+                        if p < cursor:
+                            break
+                        stripped_parts.append(marked_text[cursor:p])
+                        resolved_positions.append(p - removed)
+                        cursor = p + len(s)
+                        removed += len(s)
+                    else:
+                        stripped_parts.append(marked_text[cursor:])
+                        if "".join(stripped_parts) == full_text:
+                            batch_ok = True
+                            for pos in resolved_positions:
+                                if 0 < pos < len(full_text):
+                                    pin_chars.append(pos)
+            except Exception:
+                batch_ok = False
+            if not batch_ok:
+                for idx, chars in msg_char_specs:
+                    _resolve_one_msg_char(idx, chars)
         return sorted(set(pin_chars)), sorted(set(pin_tokens))
 
     def thinking_on(self, kwargs: dict) -> bool:
@@ -1445,9 +1495,10 @@ class Service:
             return self.tok.encode(prompt, parse_special=True)
         return self.tok.encode(prompt, parse_special=True, plain=plain, cuts=cuts)
 
-    def _splice_videos(self, prompt: str, plain: list, cuts: list, videos: list[str]) -> tuple[str, list, list]:
-        """Each of the template's video markers replaced by its video's text, in order; the plain spans and cuts after
-        each move with it. A marker inside message text is plain text, not a video's (render_text marked it)."""
+    def _splice_videos(self, prompt: str, plain: list, cuts: list, videos: list[str],
+                       out_pins: list[int] | None = None) -> tuple[str, list, list]:
+        """Each of the template's video markers replaced by its video's text, in order; the plain spans, cuts, and
+        optional `out_pins` after each move with it. A marker inside message text is plain text, not a video's."""
         marker = self.dialect.video_marker
         found, at = [], 0
         while (j := prompt.find(marker, at)) >= 0:
@@ -1465,6 +1516,8 @@ class Service:
 
         def moved(a):
             return a + sum(d for j, d in growth if j < a)
+        if out_pins is not None:
+            out_pins[:] = [moved(p) for p in out_pins]
         return "".join(out), [(moved(a), b + moved(a) - a) for a, b in plain], [moved(c) for c in cuts]
 
     def video_on(self) -> bool:
@@ -1565,7 +1618,7 @@ class Service:
         prompt_str, plain, cuts = self.render_text(messages, tools, kwargs)
         pin_chars, pin_tokens = self.resolve_cache_prefix(messages, tools, kwargs, prompt_str, cache_prefix) if cache_prefix else ([], [])
         if spliced is not None:
-            prompt_str, plain, cuts = self._splice_videos(prompt_str, plain, cuts, spliced)
+            prompt_str, plain, cuts = self._splice_videos(prompt_str, plain, cuts, spliced, out_pins=pin_chars)
         tail = self.dialect.nothink_lead + force if force and kwargs.get("enable_thinking", True) is False else ""
         helper = PromptText(self.tok, prompt_str + tail, plain, tail, cuts=cuts, pin_chars=pin_chars)
         ids = helper.ids()
@@ -1938,8 +1991,13 @@ class Service:
                         gprompt0 = None
                         if forced_now and has_grammar:
                             if isinstance(ids, PromptText) and ids.tail:
-                                tail_n = len(self.tok.encode(ids.tail, parse_special=True))
-                                ids, max_new = ids.resolve(max_new, self.engine.max_context)
+                                prompt_text = ids
+                                tail_n = len(self.tok.encode(prompt_text.tail, parse_special=True))
+                                ids, max_new = prompt_text.resolve(max_new, self.engine.max_context)
+                                if prompt_text.pin_chars or prompt_text.pin_tokens:
+                                    resolved_pins = prompt_text.resolved_pins()
+                                    if resolved_pins:
+                                        sampling = {**(sampling or {}), PINS_KEY: resolved_pins}
                                 gprompt0 = len(ids) - tail_n
                             elif not isinstance(ids, PromptText):
                                 tail_n = len(self.tok.encode(opening_text, parse_special=True))

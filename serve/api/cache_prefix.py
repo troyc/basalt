@@ -8,6 +8,7 @@ from serve.frontend import TextParts
 
 REQUEST_KEY = "cache_prefix"
 PINS_KEY = "_cache_prefix_pins"       # resolved token offsets for the ID path (sampling dict)
+MAX_PINS_PER_REQUEST = 16             # matches C++ basalt::core::kMaxPinsPerRequest
 
 _VALID_KEY_SETS = (
     frozenset({"messages"}),
@@ -40,7 +41,7 @@ def _message_text_len(msg: dict) -> int:
     return 0
 
 
-def _validate_one(spec, messages: list[dict], label: str) -> dict:
+def _validate_one(spec, messages: list[dict], label: str, index_map: list[int] | None = None) -> dict:
     if not isinstance(spec, dict) or not spec:
         raise ValueError(f"{label}: expected a non-empty object")
     keys = frozenset(spec.keys())
@@ -62,31 +63,39 @@ def _validate_one(spec, messages: list[dict], label: str) -> dict:
     idx, chars = spec["message"], spec["chars"]
     if not _is_int(idx) or idx < 0:
         raise ValueError(f"{label}.message: expected an integer >= 0, not {idx!r}")
-    if idx >= len(messages):
-        raise ValueError(f"{label}.message ({idx}) out of range for {len(messages)} message(s)")
+    bound = len(index_map) if index_map is not None else len(messages)
+    if idx >= bound:
+        raise ValueError(f"{label}.message ({idx}) out of range for {bound} message(s)")
+    norm_idx = index_map[idx] if index_map is not None else idx
     if not _is_int(chars) or chars < 1:
         raise ValueError(f"{label}.chars: expected an integer >= 1, not {chars!r}")
-    text_len = _message_text_len(messages[idx])
+    text_len = _message_text_len(messages[norm_idx])
     if chars > text_len:
         raise ValueError(f"{label}.chars ({chars}) exceeds message {idx} text length ({text_len})")
-    return {"message": idx, "chars": chars}
+    return {"message": norm_idx, "chars": chars}
 
 
-def checked_cache_prefix(req: dict, messages: list[dict]) -> list[dict]:
+def checked_cache_prefix(req: dict, messages: list[dict], index_map: list[int] | None = None) -> list[dict]:
     """Validate `req["cache_prefix"]` and return a normalized list of boundary specs (empty when absent).
 
-    Raises ValueError (HTTP 400 before streaming) on malformed types, unknown/mixed keys, or out-of-range
-    message/character bounds. Token bounds are validated against the tokenized prompt length later.
+    Raises ValueError (HTTP 400 before streaming) on malformed types, unknown/mixed keys, too many
+    boundaries (at most MAX_PINS_PER_REQUEST), or out-of-range message/character bounds.
+    When `index_map` is provided (client index -> normalized index after tool-result call-order sorting),
+    `{"message": I, "chars": N}` is mapped to the corresponding normalized message; `{"messages": K}`
+    counts messages in the normalized render order, and `chars` counts text length after document expansion.
+    Token bounds are validated against the tokenized prompt length later.
     """
     raw = req.get(REQUEST_KEY)
     if raw is None:
         return []
     if isinstance(raw, dict):
-        return [_validate_one(raw, messages, REQUEST_KEY)]
+        return [_validate_one(raw, messages, REQUEST_KEY, index_map)]
     if isinstance(raw, list):
         if not raw:
             raise ValueError(f"{REQUEST_KEY}: expected a non-empty list of boundary objects")
-        return [_validate_one(item, messages, f"{REQUEST_KEY}[{i}]") for i, item in enumerate(raw)]
+        if len(raw) > MAX_PINS_PER_REQUEST:
+            raise ValueError(f"{REQUEST_KEY}: at most {MAX_PINS_PER_REQUEST} boundaries per request")
+        return [_validate_one(item, messages, f"{REQUEST_KEY}[{i}]", index_map) for i, item in enumerate(raw)]
     raise ValueError(f"{REQUEST_KEY}: expected an object or a list of objects")
 
 

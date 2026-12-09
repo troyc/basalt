@@ -33,6 +33,9 @@ class ByteTokenizer:
                 i += 1
         return out
 
+    def token_bytes(self, i: int) -> bytes:
+        return self.SPECIALS[i - 256].encode("utf-8") if i >= 256 else bytes([i])
+
     def decode(self, ids, errors="replace"):
         raw = bytearray()
         for t in ids:

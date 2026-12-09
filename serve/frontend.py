@@ -675,16 +675,18 @@ def _checked_tool_call(call: dict, label: str = "each tool call") -> dict:
     return {**call, "function": {"name": name, "arguments": args}}
 
 
-def openai_to_messages(req: dict) -> tuple[list[dict], list[dict] | None, dict]:
+def openai_to_messages(req: dict, index_map: list[int] | None = None) -> tuple[list[dict], list[dict] | None, dict]:
     """OpenAI Chat Completions -> (template messages, template tools, template kwargs)."""
     messages = []
-    for m in _object_list(req.get("messages"), "messages"):
+    for orig_i, m in enumerate(_object_list(req.get("messages"), "messages")):
         role = m.get("role")
         if not isinstance(role, str) or not role:
             raise ValueError("each message must have a string role")
         if role == "developer":
             role = "system"
         out = {"role": role, "content": _parts_of(m.get("content"))}
+        if index_map is not None:
+            out["_orig_idx"] = orig_i
         if role == "tool":
             out["_call_id"] = m.get("tool_call_id")
         rc = m.get("reasoning_content")
@@ -713,6 +715,11 @@ def openai_to_messages(req: dict) -> tuple[list[dict], list[dict] | None, dict]:
             out["tool_calls"] = calls
         messages.append(out)
     _order_chat_tool_results(messages)
+    if index_map is not None:
+        mapped = [0] * len(messages)
+        for norm_i, msg in enumerate(messages):
+            mapped[msg.pop("_orig_idx")] = norm_i
+        index_map[:] = mapped
     tools = [t.get("function", t) if t.get("type") == "function" else t
              for t in _tool_list(req.get("tools"), "function")] or None
     # Thinking, strongest first: off from any field (enable_thinking false, an effort of none, reasoning_budget 0,

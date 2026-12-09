@@ -114,7 +114,7 @@ class PromptText:
                 (" pin_tok=" + ",".join(map(str, self.pin_tokens)) if self.pin_tokens else ""))
 
     def resolved_pins(self) -> list[int]:
-        """Resolved token-index pins when tokenizing in Python (validates pin_tokens against len(ids))."""
+        """Resolved token-index pins for the ID path (validates pin_tokens against len(ids))."""
         if self._resolved_pins is not None:
             return self._resolved_pins
         ids = self.ids()
@@ -125,27 +125,16 @@ class PromptText:
             out.append(t)
         if self.pin_chars:
             target_bytes = self.byte_pins()
-            tok_bytes_fn = getattr(self.tok, "token_bytes", None)
-            if tok_bytes_fn is not None:
-                acc, i = 0, 0
-                for b in target_bytes:
-                    while i < len(ids):
-                        sz = len(tok_bytes_fn(ids[i]))
-                        if acc + sz > b:
-                            break
-                        acc += sz
-                        i += 1
-                    if 0 < i < len(ids):
-                        out.append(i)
-            else:
-                for ch in self.pin_chars:
-                    prefix = self.body[:ch]
-                    sub_plain = [(a, min(b, ch)) for a, b in self.plain if a < ch]
-                    sub_cuts = [c for c in self.cuts if c < ch]
-                    pre_ids = self.tok.encode(prefix, parse_special=True, plain=sub_plain, cuts=sub_cuts) \
-                        if sub_plain or sub_cuts else self.tok.encode(prefix, parse_special=True)
-                    if 0 < len(pre_ids) < len(ids) and ids[:len(pre_ids)] == pre_ids:
-                        out.append(len(pre_ids))
+            acc, i = 0, 0
+            for b in target_bytes:
+                while i < len(ids):
+                    sz = len(self.tok.token_bytes(ids[i]))
+                    if acc + sz > b:
+                        break
+                    acc += sz
+                    i += 1
+                if 0 < i < len(ids):
+                    out.append(i)
         self._resolved_pins = sorted(set(out))
         return self._resolved_pins
 
