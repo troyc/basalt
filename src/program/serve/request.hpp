@@ -63,6 +63,8 @@ protected:
     int req_logprobs{};   // logprobs=K: a P line ahead of every sent pick, with the K likeliest tokens (-1: off)
     std::vector<float> req_bias{};
     std::string emb_path{};
+    std::string held_emb_path{};     // the held prompt's embeddings file, when PMATCH resolved its image keys
+    std::vector<ImgKey> held_imgs{};  // those keys: the image load takes them for the same file instead of hashing again
     std::vector<int64_t> ids{};
     std::string pe{};
     bool ids_ok{};

@@ -63,6 +63,8 @@ Flow Request::parse() {
     req_score_top = 20;
     req_logprobs = -1;   // logprobs=K (0..20): each sent pick's log probability and the row's K likeliest tokens
     req_clip = 0;   // clip=1 (GENT): max_new is a cap, cut to the room the context leaves after the prompt
+    held_emb_path.clear();
+    held_imgs.clear();
     auto req_script_filter = runtime_.o.script_filter;
     if (endp != nullptr) {   // GENI takes the same keys (image requests were always greedy); its
                              // embedding file path is the first token without an =
@@ -219,6 +221,10 @@ Flow Request::parse() {
                 // what follows the held prompt is the reply so far, unless reply=N says it began earlier (the held
                 // prompt of a pass after a thinking budget holds the reply before the pass)
                 if (!more.empty() && req_reply < 0) req_reply = (int64_t) it->second.ids.size();
+                if (it->second.has_imgs && !it->second.emb_path.empty()) {   // the held prompt starts the request
+                    held_emb_path = it->second.emb_path;
+                    held_imgs = it->second.imgs;
+                }
                 ids.insert(ids.end(), more.begin(), more.end());
             }
         } else {

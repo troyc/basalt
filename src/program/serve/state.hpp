@@ -368,7 +368,7 @@ public:
         std::vector<int32_t> ids;
         bool media = false;        ///< its pictures are placed by the request that reads it: a held conversation meets it only as an exact prefix
         bool cvec = true;          ///< control vector setting requested for this prompt
-        std::string emb_path;      ///< SVM1 manifest path resolved on the command thread (empty once resolved or for EVS1)
+        std::string emb_path;      ///< embeddings file or SVM1 manifest, resolved on the command thread in PMATCH
         std::vector<ImgKey> imgs;  ///< image/video keys resolved from the embeddings file when `has_imgs` is true
         bool has_imgs = false;     ///< true when `imgs` carries the prompt's exact image/video identities
     };

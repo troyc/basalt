@@ -73,18 +73,9 @@ void Runtime::take_prompt_ids(const std::string& cmd) {
         return;
     }
     p.ids.assign(v.begin(), v.end());
-    if (!emb_path.empty()) {
-        if (std::FILE* ef = basalt::platform::open_file_utf8(emb_path, "rb")) {
-            const EmbeddingsFileKind kind = detect_embeddings_kind(ef);
-            if (kind == EmbeddingsFileKind::evs1) {
-                p.has_imgs = hash_evs1_stream(ef, p.ids, o.image_pad_id, o.video_pad_id, p.imgs);
-            } else if (kind == EmbeddingsFileKind::svm1) {
-                // SVM1 manifests reference MediaCache handles owned by the command thread; resolve there in PMATCH.
-                p.emb_path = std::move(emb_path);
-            }
-            std::fclose(ef);
-        }
-    }
+    // Both embeddings formats are resolved on the command thread (PMATCH): the reader thread answers STOP and other
+    // PROMPT lines at once, and never waits on a file read or a hash.
+    if (!emb_path.empty()) p.emb_path = std::move(emb_path);
     const size_t n = p.ids.size();
     const uint64_t handle = hold_prompt(std::move(p));
     std::printf("PROMPT %llu %zu\n", (unsigned long long) handle, n);
@@ -111,22 +102,26 @@ void Runtime::prompt_command(const std::string& cmd) {
     }
     if (!p.has_imgs && !p.emb_path.empty()) {
         if (std::FILE* ef = basalt::platform::open_file_utf8(p.emb_path, "rb")) {
-            if (detect_embeddings_kind(ef) == EmbeddingsFileKind::svm1 &&
-                resolve_svm1_stream(ef, p.ids, o.image_pad_id, o.video_pad_id,
-                                    [this](const std::string& h, int& nr, uint64_t& hash) {
-                                        return lookup_media_handle(h, nr, hash);
-                                    },
-                                    p.imgs)) {
+            const EmbeddingsFileKind kind = detect_embeddings_kind(ef);
+            bool ok = false;
+            if (kind == EmbeddingsFileKind::evs1) {
+                ok = hash_evs1_stream(ef, p.ids, o.image_pad_id, o.video_pad_id, p.imgs);
+            } else if (kind == EmbeddingsFileKind::svm1) {
+                ok = resolve_svm1_stream(ef, p.ids, o.image_pad_id, o.video_pad_id,
+                                         [this](const std::string& h, int& nr, uint64_t& hash) {
+                                             return lookup_media_handle(h, nr, hash);
+                                         },
+                                         p.imgs);
+            }
+            std::fclose(ef);
+            if (ok) {   // the path stays: the request's image load takes these keys for the same file (held_imgs)
                 p.has_imgs = true;
-                p.emb_path.clear();
                 std::lock_guard<std::mutex> lk(gent_mu);
                 if (const auto it = prompts.find(handle); it != prompts.end()) {
                     it->second.imgs = p.imgs;
                     it->second.has_imgs = true;
-                    it->second.emb_path.clear();
                 }
             }
-            std::fclose(ef);
         }
     }
     std::string reply = "PMATCH " + std::to_string((unsigned long long) handle);
