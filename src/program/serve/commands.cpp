@@ -54,7 +54,7 @@ uint64_t fnv1a(const void* data, size_t n, uint64_t h) {
     return h;
 }
 
-std::vector<ImgKey> Runtime::imgs_below(const std::vector<ImgKey>& all, int64_t L) {
+std::vector<ImgKey> Runtime::imgs_below(const std::vector<ImgKey>& all, int64_t L) const {
     std::vector<ImgKey> v;
     for (const ImgKey& k : all) if (k.start < L) v.push_back(k);
     return v;

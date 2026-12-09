@@ -101,7 +101,7 @@ int run_prefix_pin_cache_test() {
         if (!check(cache.has({3, 3}, {}, true) && cache.has({4, 4}, {}, true), "U2 and U3 kept")) return 1;
     }
 
-    // 5. Image key matching
+    // 5. Image key matching (both image-bearing pins and text-only pins before later images)
     {
         PrefixPinCache cache(4);
         const std::vector<ConversationImageKey> img_a{{1, 0xABCD}};
@@ -111,6 +111,17 @@ int run_prefix_pin_cache_test() {
         if (!check(cache.best(prompt, img_a, true).tokens == 3, "matching image pin hits")) return 1;
         if (!check(cache.best(prompt, img_b, true).tokens == 0, "mismatched image hash misses")) return 1;
         if (!check(cache.best(prompt, {}, true).tokens == 0, "missing image misses")) return 1;
+
+        // Text-only system pin (empty imgs) matches a multimodal prompt whose images start at or after the pin
+        PrefixPinCache sys_cache(4);
+        sys_cache.put(make_pin({10, 20, 30}, 512, true, {}));
+        const std::vector<int32_t> mm_prompt = {10, 20, 30, 99, 99, 40};
+        const std::vector<ConversationImageKey> img_after{{3, 0x1111}};
+        const std::vector<ConversationImageKey> img_inside{{2, 0x2222}};
+        if (!check(sys_cache.best(mm_prompt, img_after, true).tokens == 3,
+                   "text-only pin matches multimodal prompt with image after pin")) return 1;
+        if (!check(sys_cache.best(mm_prompt, img_inside, true).tokens == 0,
+                   "text-only pin rejects prompt with image inside pin")) return 1;
     }
 
     // 6. evict_until_fits and clear

@@ -1,17 +1,28 @@
 """Tests for explicit `cache_prefix` validation, boundary resolution, HTTP 400s, and pin-aware slot routing."""
 from __future__ import annotations
 
+import base64
+import concurrent.futures
 import http.client
+import io
 import json
+import queue
+import struct
+import subprocess
+import sys
+import tempfile
 import threading
+import types
 import unittest
 from http.server import ThreadingHTTPServer
+from pathlib import Path
+from unittest import mock
 
 from serve.api.cache_prefix import PINS_KEY, checked_cache_prefix, common_prefix_len, splice_message_sentinel
 from serve.engine.mock import MockEngine
 from serve.engine.process import ProcessEngine
-from serve.frontend import ChatTemplate, TextParts
-from serve.handler import make_handler
+from serve.frontend import ChatTemplate, TextParts, openai_to_messages
+from serve.handler import make_handler, serve
 from serve.models.qwen4 import Qwen4, Qwen4Template
 from serve.prompt import PromptText
 from serve.router import Router
@@ -313,6 +324,571 @@ class TestPinAwareSlotRouting(unittest.TestCase):
         # If slot 0 had a DEEPER shared checkpoint (3000 > pin_match 2000), slot 0 is still preferred.
         e2 = self._engine_with_slots([3500, 0])
         self.assertEqual(e2.pick_slot([3000, 0], 3200, pin_match=2000), 0)
+
+    def test_same_length_tie_breaking_prefers_lru_or_exact_shorter_slot(self):
+        # All slots are warm; slot 0 is hot (most recently used) and holds 9200 tokens, slot 2 is LRU.
+        # With pin_match >= meet[slot], pick_slot must take LRU slot 2 rather than truncating hot slot 0.
+        e = self._engine_with_slots([9200, 5000, 3000])
+        e.slot_used = [100.0, 50.0, 10.0]
+        self.assertEqual(e.pick_slot([1930, 1930, 1930], 2345, pin_match=1930), 2)
+        # Longer pin_match also avoids truncating any warm slot.
+        self.assertEqual(e.pick_slot([1930, 1930, 1930], 2345, pin_match=2000), 2)
+        # A slot holding ONLY the pinned prefix (no unshared suffix) is preferred directly without truncation.
+        e2 = self._engine_with_slots([9200, 1930, 5000])
+        e2.slot_used = [100.0, 90.0, 10.0]
+        self.assertEqual(e2.pick_slot([1930, 1930, 1930], 2345, pin_match=1930), 1)
+
+    def test_hold_prompt_sends_emb_path_for_multimodal_requests(self):
+        e = ProcessEngine.__new__(ProcessEngine)
+        e.prompt_lock = threading.Lock()
+        e.wlock = threading.Lock()
+        e.prompt_q = queue.Queue()
+        e.prompt_q.put("PROMPT 7 4")
+        e.gen = 1
+        e.silence_s = 0
+        e.alive = lambda: True
+        buf = io.StringIO()
+        e.proc = types.SimpleNamespace(stdin=buf)
+
+        handle, n = e._hold_prompt([10, 20, 30, 40], "/tmp/req-1.sve", pins=[2])
+        self.assertEqual((handle, n), (7, 4))
+        self.assertEqual(buf.getvalue(), "PROMPTI img emb=/tmp/req-1.sve pin=2 10,20,30,40\n")
+
+
+class _FakeVision:
+    """Minimal Vision double that writes real EVS1 .sve records so the engine hashes distinct images distinctly."""
+
+    in_engine = False
+
+    def __init__(self, tmpdir: Path, img_tokens: int = 32):
+        self.dir = tmpdir
+        self.img_tokens = img_tokens
+        self._seq = 0
+
+    def read(self, sources, access=None):
+        out = []
+        for s in sources:
+            if isinstance(s, str) and s.startswith("data:") and "," in s:
+                out.append(base64.b64decode(s.split(",", 1)[1]))
+            else:
+                out.append(str(s).encode("utf-8"))
+        return out
+
+    def encode(self, datas: list[bytes]):
+        self._seq += 1
+        out = self.dir / f"req-{self._seq}.sve"
+        counts = []
+        with open(out, "wb") as f:
+            for d in datas:
+                val = float((sum(d) % 997) + 1)
+                hdr = struct.pack("<5i", 0x31455653, self.img_tokens, self.img_tokens, 1, 2)
+                rows = struct.pack("<" + "f" * (self.img_tokens * 2), *([val] * (self.img_tokens * 2)))
+                f.write(hdr + rows)
+                counts.append(self.img_tokens)
+        return out, counts
+
+
+class TestMultimodalPinResolution(unittest.TestCase):
+    def test_prepare_maps_pins_before_and_after_image_and_allows_expanded_token_pin(self):
+        with tempfile.TemporaryDirectory() as td:
+            tok = _WordTok()
+            eng = _RecordingEngine(tok)
+            eng.max_context = 4096
+            vis = _FakeVision(Path(td), img_tokens=16)
+            svc = Service(eng, tok, Qwen4Template(), dialect=Qwen4(), vision=vis)
+            msgs, _, _ = openai_to_messages({"messages": [
+                {"role": "system", "content": "Shared system rules."},
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "image_url", "image_url": {"url": "data:image/png;base64,QUFB"}},
+                        {"type": "text", "text": "Describe the image."},
+                    ],
+                },
+                {"role": "assistant", "content": "A picture."},
+                {"role": "user", "content": "Follow up."},
+            ]})
+            pins: list[int] = []
+            ids, _, _ = svc.prepare(
+                msgs, None, {"enable_thinking": False}, max_new=16,
+                cache_prefix=[{"messages": 1}, {"messages": 2}], out_pins=pins,
+            )
+            self.assertEqual(len(pins), 2)
+            # First pin (system message) sits strictly before the image pad run.
+            pad_id = tok.encode(Qwen4().image_pad, parse_special=True)[0]
+            first_pad = ids.index(pad_id)
+            last_pad = len(ids) - 1 - ids[::-1].index(pad_id)
+            self.assertEqual(last_pad - first_pad + 1, 16)
+            self.assertLess(pins[0], first_pad)
+            # Second pin (after user message containing the image) shifts past all 16 expanded pad tokens.
+            self.assertGreater(pins[1], last_pad)
+            self.assertIn("Describe the image.", tok.decode(ids[:pins[1]]))
+            self.assertNotIn("A picture.", tok.decode(ids[:pins[1]]))
+
+            # Explicit token pin past unexpanded length but within expanded length succeeds.
+            pins_tok: list[int] = []
+            unexpanded_len = len(ids) - 15
+            ids2, _, _ = svc.prepare(
+                msgs, None, {"enable_thinking": False}, max_new=16,
+                cache_prefix=[{"messages": 1}, {"tokens": unexpanded_len + 5}], out_pins=pins_tok,
+            )
+            self.assertIn(unexpanded_len + 5, pins_tok)
+            self.assertGreater(len(ids2), unexpanded_len + 5)
+
+
+FAKE_PIN_ENGINE = r'''
+import json, struct, sys, threading, time
+
+SLOTS = 12
+IMAGE_PAD = int(sys.argv[1])
+LOG_PATH = sys.argv[2]
+
+log_lock = threading.Lock()
+def record(obj):
+    with log_lock:
+        with open(LOG_PATH, "a", encoding="utf-8") as f:
+            f.write(json.dumps(obj) + "\n")
+
+def fnv1a(data, h=1469598103934665603):
+    mask = (1 << 64) - 1
+    for b in data:
+        h ^= b
+        h = (h * 1099511628211) & mask
+    return h
+
+def hash_sve(path, ids):
+    out = []
+    with open(path, "rb") as f:
+        i, n = 0, len(ids)
+        while i < n:
+            if ids[i] != IMAGE_PAD:
+                i += 1
+                continue
+            hdr = f.read(20)
+            if len(hdr) != 20:
+                return None
+            magic, nrows, nx, ny, embd = struct.unpack("<5i", hdr)
+            if magic != 0x31455653 or nrows < 1 or embd < 1:
+                return None
+            run = 0
+            while i + run < n and run < nrows and ids[i + run] == IMAGE_PAD:
+                run += 1
+            if run != nrows or (i + run < n and ids[i + run] == IMAGE_PAD):
+                return None
+            rows = f.read(nrows * embd * 4)
+            if len(rows) != nrows * embd * 4:
+                return None
+            h = fnv1a(struct.pack("<3q", nrows, nx, ny))
+            h = fnv1a(rows, h)
+            out.append((i, h))
+            i += run
+    return out
+
+def imgs_below(imgs, limit):
+    return [(s, h) for (s, h) in imgs if s < limit]
+
+def tok_text(text):
+    # Match _ByteTok: special tags <...> -> fixed ids >= 256; other bytes -> 0..255.
+    tags = {
+        "<|im_start|>": 256, "<|im_end|>": 257, "<|vision_start|>": 258,
+        "<|vision_end|>": 259, "<|image_pad|>": IMAGE_PAD, "<think>": 261, "</think>": 262,
+        "<tool_call>": 263, "</tool_call>": 264,
+    }
+    out = []
+    i = 0
+    while i < len(text):
+        hit = False
+        for tag, tid in tags.items():
+            if text.startswith(tag, i):
+                out.append(tid)
+                i += len(tag)
+                hit = True
+                break
+        if not hit:
+            for b in text[i].encode("utf-8"):
+                out.append(b)
+            i += 1
+    return out
+
+def tok_bytes_len(tid):
+    rev = {256: 12, 257: 10, 258: 16, 259: 14, IMAGE_PAD: 13, 261: 7, 262: 8, 263: 11, 264: 12}
+    return rev.get(tid, 1)
+
+prompts = {}   # handle -> dict(ids, media, pins, imgs, has_imgs)
+hseq = 0
+slots = [{"ids": [], "imgs": [], "checks": [], "active": False} for _ in range(SLOTS)]
+pins = []      # list of (ids, imgs)
+
+import queue
+cmds = queue.Queue()
+def reader():
+    rd = sys.stdin.buffer
+    global hseq
+    while True:
+        raw = rd.readline()
+        if not raw:
+            break
+        l = raw.decode("utf-8").strip()
+        if l.startswith("PROMPT "):
+            w = l.split()
+            nbytes = int(w[1])
+            pin_bytes = []
+            for tok in w[2:]:
+                if tok.startswith("pin_byte="):
+                    pin_bytes = [int(x) for x in tok[9:].split(",") if x]
+            body = rd.read(nbytes).decode("utf-8")
+            ids = tok_text(body)
+            rp = []
+            acc, ti = 0, 0
+            for b in sorted(set(pin_bytes)):
+                while ti < len(ids):
+                    sz = tok_bytes_len(ids[ti])
+                    if acc + sz > b:
+                        break
+                    acc += sz
+                    ti += 1
+                if 0 < ti < len(ids):
+                    rp.append(ti)
+            hseq += 1
+            prompts[hseq] = {"ids": ids, "media": False, "pins": sorted(set(rp)), "imgs": [], "has_imgs": False}
+            print(f"PROMPT {hseq} {len(ids)}", flush=True)
+            continue
+        if l.startswith("PROMPTI"):
+            w = l.split()
+            media, emb_path, rp = False, None, []
+            for tok in w[1:-1]:
+                if tok == "img":
+                    media = True
+                elif tok.startswith("emb="):
+                    emb_path = tok[4:]
+                    media = True
+                elif tok.startswith("pin="):
+                    rp = [int(x) for x in tok[4:].split(",") if x]
+            ids = [int(x) for x in w[-1].split(",") if x]
+            imgs, has_imgs = [], False
+            if emb_path:
+                parsed = hash_sve(emb_path, ids)
+                if parsed is not None:
+                    imgs, has_imgs = parsed, True
+            hseq += 1
+            prompts[hseq] = {"ids": ids, "media": media, "pins": sorted(set(rp)), "imgs": imgs, "has_imgs": has_imgs}
+            print(f"PROMPT {hseq} {len(ids)}", flush=True)
+            continue
+        cmds.put(l)
+    cmds.put(None)
+
+threading.Thread(target=reader, daemon=True).start()
+print(f"INFO engine=0.7.0 text_prompt=1 batch_slots={SLOTS} slot_cache=1 slot0_solo=1 solo_any_slot=1", flush=True)
+print("READY 65536 stop", flush=True)
+
+def lcp(a, b):
+    lim = min(len(a), len(b))
+    i = 0
+    while i < lim and a[i] == b[i]:
+        i += 1
+    return i
+
+def pin_best(ids, imgs, media, has_imgs):
+    best = 0
+    if not media or has_imgs:
+        for pids, pimgs in pins:
+            n = len(pids)
+            if 0 < n < len(ids) and ids[:n] == pids and imgs_below(imgs, n) == pimgs:
+                best = max(best, n)
+    else:
+        first_m = next((i for i, t in enumerate(ids) if t == IMAGE_PAD), len(ids))
+        for pids, pimgs in pins:
+            n = len(pids)
+            if 0 < n <= first_m and n < len(ids) and ids[:n] == pids and not pimgs:
+                best = max(best, n)
+    return best
+
+def run_prefill(slot, ids, imgs, req_pins):
+    sl = slots[slot]
+    vram_best = 0
+    if sl["ids"] and len(sl["ids"]) < len(ids) and ids[:len(sl["ids"])] == sl["ids"] and imgs_below(imgs, len(sl["ids"])) == sl["imgs"]:
+        vram_best = len(sl["ids"])
+    for cids, cimgs in sl["checks"]:
+        cl = len(cids)
+        if cl > vram_best and cl < len(ids) and ids[:cl] == cids and imgs_below(imgs, cl) == cimgs:
+            vram_best = cl
+    pm = pin_best(ids, imgs, False, True)
+    reused = pm if pm > vram_best else vram_best
+    checks = []
+    # Keep root/pin checkpoints + media_at checkpoint (right after last image pad) + turn_at checkpoint.
+    for p in req_pins:
+        if 0 < p < len(ids):
+            c = (ids[:p], imgs_below(imgs, p))
+            checks.append(c)
+            if c not in pins:
+                pins.append(c)
+    if imgs:
+        last_start = imgs[-1][0]
+        end = last_start
+        while end < len(ids) and ids[end] == IMAGE_PAD:
+            end += 1
+        if 0 < end < len(ids) - 1:
+            checks.append((ids[:end], imgs_below(imgs, end)))
+    checks.append((ids[:-1], imgs_below(imgs, len(ids) - 1)))
+    # Simulate generated reply tokens (3 tokens + <|im_end|>).
+    reply = [ord("o"), ord("k"), 257]
+    sl["ids"] = ids + reply[:-1]
+    sl["imgs"] = imgs_below(imgs, len(sl["ids"]))
+    sl["checks"] = checks
+    record({"slot": slot, "prompt": len(ids), "reused": reused, "media": bool(imgs)})
+    return reused, reply
+
+while True:
+    line = cmds.get()
+    if line is None or line == "QUIT":
+        break
+    if line.startswith("PFREE "):
+        prompts.pop(int(line.split()[1]), None)
+        continue
+    if line.startswith("PMATCH "):
+        h = int(line.split()[1])
+        p = prompts[h]
+        ids, media, imgs, has_imgs = p["ids"], p["media"], p["imgs"], p["has_imgs"]
+        check_imgs = (not media) or has_imgs
+        parts = []
+        for b in range(SLOTS):
+            sl = slots[b]
+            if sl["active"] or not sl["ids"]:
+                parts.append("0:0")
+                continue
+            held = len(sl["ids"])
+            sh = lcp(ids, sl["ids"])
+            m = held if held < len(ids) and sh == held else 0
+            if m > 0 and check_imgs and imgs_below(imgs, m) != imgs_below(sl["imgs"], m):
+                m = 0
+            for cids, cimgs in sl["checks"]:
+                cl = len(cids)
+                if cl > m and cl <= sh and cl < len(ids) and ids[:cl] == cids:
+                    if not check_imgs or imgs_below(imgs, cl) == cimgs:
+                        m = cl
+            parts.append(f"{m}:{held}")
+        pm = pin_best(ids, imgs, media, has_imgs)
+        suffix = f" pin={pm}" if pm > 0 else ""
+        print(f"PMATCH {h} {' '.join(parts)}{suffix}", flush=True)
+        continue
+    if line.startswith(("SGEN ", "SGENI ", "BGEN ", "BGENI ")):
+        w = line.split()
+        cmd = w[0]
+        slot = int(w[1])
+        ref = w[-1]
+        h = int(ref[1:].split("+")[0])
+        p = prompts[h]
+        imgs = p["imgs"]
+        if cmd in ("SGENI", "BGENI") and not p["has_imgs"]:
+            emb_path = w[-2]
+            imgs = hash_sve(emb_path, p["ids"]) or []
+        reused, reply = run_prefill(slot, p["ids"], imgs, p["pins"])
+        if cmd in ("SGEN", "SGENI"):
+            print(f"RESUME {reused}", flush=True)
+            print(f"REUSED {reused}", flush=True)
+            for t in reply:
+                print(f"T {t}", flush=True)
+            print(f"DONE {len(reply)} {len(p['ids'])} 1.0 1.0 stop 0 0 {reused}", flush=True)
+        else:
+            slots[slot]["active"] = True
+            print(f"RESUME {reused}", flush=True)
+            print(f"REUSED {reused}", flush=True)
+            print(f"T {reply[0]}", flush=True)
+            print(f"DONE 1 {len(p['ids'])} 1.0 1.0 stop 0 0 {reused}", flush=True)
+            print(f"BADM {slot} 1", flush=True)
+            # Small decode pause so simultaneous requests overlap on distinct slots.
+            def finish_slot(b=slot, rest=reply[1:]):
+                time.sleep(0.08)
+                print(f"BT {b} {' '.join(str(t) for t in rest)}", flush=True)
+                slots[b]["active"] = False
+                print(f"BDONE {b} {1 + len(rest)} stop 1.0 0 0", flush=True)
+            threading.Thread(target=finish_slot, daemon=True).start()
+'''
+
+
+class _ByteTok:
+    """Byte + special-tag tokenizer matching FAKE_PIN_ENGINE."""
+
+    IMAGE_PAD = 260
+    TAGS = {
+        "<|im_start|>": 256, "<|im_end|>": 257, "<|vision_start|>": 258,
+        "<|vision_end|>": 259, "<|image_pad|>": IMAGE_PAD, "<think>": 261, "</think>": 262,
+        "<tool_call>": 263, "</tool_call>": 264,
+    }
+    REV = {v: k.encode("utf-8") for k, v in TAGS.items()}
+
+    def encode(self, text: str, parse_special: bool = False, plain=(), cuts=()) -> list[int]:
+        out: list[int] = []
+        i = 0
+        while i < len(text):
+            if parse_special:
+                hit = False
+                for tag, tid in self.TAGS.items():
+                    if text.startswith(tag, i):
+                        out.append(tid)
+                        i += len(tag)
+                        hit = True
+                        break
+                if hit:
+                    continue
+            out.extend(text[i].encode("utf-8"))
+            i += 1
+        return out
+
+    def decode(self, ids: list[int]) -> str:
+        buf = bytearray()
+        for t in ids:
+            if t in self.REV:
+                buf.extend(self.REV[t])
+            else:
+                buf.append(t)
+        return buf.decode("utf-8", errors="replace")
+
+    def token_bytes(self, i: int) -> bytes:
+        return self.REV[i] if i in self.REV else bytes([i])
+
+    def eos_ids(self):
+        return {257}
+
+
+class TestMultimodalPinSlotRouting(unittest.TestCase):
+    """Regression tests for multimodal B1 slot-stealing with cache_prefix pins (sequential & simultaneous)."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.tdir = Path(self.tmp.name)
+        script = self.tdir / "fake_pin_engine.py"
+        script.write_text(FAKE_PIN_ENGINE, encoding="utf-8")
+        self.log = self.tdir / "runs.jsonl"
+        real = subprocess.Popen
+        with mock.patch.object(
+            subprocess, "Popen",
+            lambda cmd, **kw: real([sys.executable, str(script), str(_ByteTok.IMAGE_PAD), str(self.log)], **kw),
+        ):
+            self.engine = ProcessEngine("basalt", ["--max-running", "12"])
+        self.tok = _ByteTok()
+        self.vision = _FakeVision(self.tdir, img_tokens=64)
+        self.svc = Service(self.engine, self.tok, Qwen4Template(), dialect=Qwen4(),
+                           vision=self.vision, model_name="qwen4")
+        self.httpd = serve(self.svc, port=0)
+        self.port = self.httpd.server_address[1]
+
+    def tearDown(self):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+        self.engine.unload()
+        self.tmp.cleanup()
+
+    def _chat(self, messages: list[dict], cache_prefix=None) -> dict:
+        body = {
+            "model": "qwen4",
+            "messages": messages,
+            "max_tokens": 16,
+            "chat_template_kwargs": {"enable_thinking": False},
+        }
+        if cache_prefix is not None:
+            body["cache_prefix"] = cache_prefix
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=30)
+        conn.request("POST", "/v1/chat/completions", json.dumps(body), {"Content-Type": "application/json"})
+        resp = conn.getresponse()
+        raw = resp.read().decode("utf-8")
+        conn.close()
+        self.assertEqual(resp.status, 200, raw)
+        return json.loads(raw)
+
+    def _metrics(self) -> dict:
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        conn.request("GET", "/metrics")
+        resp = conn.getresponse()
+        raw = resp.read().decode("utf-8")
+        conn.close()
+        self.assertEqual(resp.status, 200, raw)
+        return json.loads(raw)
+
+    def _runs(self) -> list[dict]:
+        return [json.loads(line) for line in self.log.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+    def _sys_prompt(self) -> str:
+        return "SYSTEM_RULES_" + ("x" * 1850)
+
+    def _long_a_text(self) -> str:
+        return "CONVERSATION_A_" + ("a" * 7000)
+
+    def _assert_scenario(self, a_has_image: bool, simultaneous: bool):
+        sys_msg = {"role": "system", "content": self._sys_prompt()}
+        img_a = "data:image/png;base64," + base64.b64encode(b"IMAGE_A_PIXELS").decode()
+        img_b = "data:image/png;base64," + base64.b64encode(b"IMAGE_B_PIXELS").decode()
+        pin = [{"messages": 1}]
+
+        # A1 (~9K tokens)
+        if a_has_image:
+            u1_a = {"role": "user", "content": [{"type": "image_url", "image_url": {"url": img_a}},
+                                                {"type": "text", "text": self._long_a_text()}]}
+        else:
+            u1_a = {"role": "user", "content": self._long_a_text()}
+        r_a1 = self._chat([sys_msg, u1_a], cache_prefix=pin)
+        reply_a1 = r_a1["choices"][0]["message"]["content"]
+
+        # A2 (hits ~99-100% on A's slot)
+        msgs_a2 = [sys_msg, u1_a, {"role": "assistant", "content": reply_a1}, {"role": "user", "content": "Turn 2 A"}]
+        r_a2 = self._chat(msgs_a2, cache_prefix=pin)
+        reply_a2 = r_a2["choices"][0]["message"]["content"]
+        a2_cached = r_a2["usage"]["prompt_tokens_details"]["cached_tokens"]
+        self.assertGreater(a2_cached / r_a2["usage"]["prompt_tokens"], 0.95)
+
+        # B1 (multimodal with DIFFERENT image of the SAME size right after system prompt) and A3
+        msgs_b1 = [
+            sys_msg,
+            {"role": "user", "content": [{"type": "image_url", "image_url": {"url": img_b}},
+                                         {"type": "text", "text": "Conversation B turn 1 question"}]},
+        ]
+        msgs_a3 = msgs_a2 + [{"role": "assistant", "content": reply_a2}, {"role": "user", "content": "Turn 3 A"}]
+
+        if simultaneous:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+                fb = pool.submit(self._chat, msgs_b1, pin)
+                fa = pool.submit(self._chat, msgs_a3, pin)
+                r_b1, r_a3 = fb.result(), fa.result()
+        else:
+            r_b1 = self._chat(msgs_b1, cache_prefix=pin)
+            r_a3 = self._chat(msgs_a3, cache_prefix=pin)
+
+        runs = self._runs()
+        self.assertEqual(len(runs), 4)
+        a1_run, a2_run = runs[0], runs[1]
+        self.assertEqual(a1_run["slot"], a2_run["slot"])
+        slot_a = a1_run["slot"]
+
+        # Identify B1 (short prompt ~2K) and A3 (long prompt ~9K) regardless of parallel completion order.
+        tail = runs[2:]
+        b1_run = min(tail, key=lambda r: r["prompt"])
+        a3_run = max(tail, key=lambda r: r["prompt"])
+
+        # B1 must land on a DIFFERENT slot from A and reuse the pinned system prefix (~1900 tokens).
+        self.assertNotEqual(b1_run["slot"], slot_a)
+        self.assertGreater(b1_run["reused"], 1800)
+        self.assertEqual(r_b1["usage"]["prompt_tokens_details"]["cached_tokens"], b1_run["reused"])
+
+        # A3 must remain on A's warm slot with ~99% cache reuse (NOT evicted down to the system prefix).
+        self.assertEqual(a3_run["slot"], slot_a)
+        self.assertGreater(a3_run["reused"] / a3_run["prompt"], 0.98)
+        self.assertEqual(r_a3["usage"]["prompt_tokens_details"]["cached_tokens"], a3_run["reused"])
+
+        # /metrics reports recent requests with prompt + reused counts matching the preserved cache.
+        m = self._metrics()
+        self.assertGreaterEqual(len(m["requests"]), 4)
+
+    def test_sequential_text_a_multimodal_b1_preserves_a_slot(self):
+        self._assert_scenario(a_has_image=False, simultaneous=False)
+
+    def test_simultaneous_text_a_multimodal_b1_preserves_a_slot(self):
+        self._assert_scenario(a_has_image=False, simultaneous=True)
+
+    def test_sequential_multimodal_a_multimodal_b1_same_size_image_preserves_a_slot(self):
+        self._assert_scenario(a_has_image=True, simultaneous=False)
+
+    def test_simultaneous_multimodal_a_multimodal_b1_same_size_image_preserves_a_slot(self):
+        self._assert_scenario(a_has_image=True, simultaneous=True)
 
 
 if __name__ == "__main__":

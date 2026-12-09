@@ -58,9 +58,7 @@ void Request::respell_prompt() {
 }
 
 Flow Request::restore() {
-    runtime_.ckd_finish();
-    if (runtime_.o.prompt_cache > 0 && runtime_.pins.enabled())
-        runtime_.pins.touch_prefixes(ids32, runtime_.req_imgs, want_cvec);   // a save that a request left behind (an error, a cancel) lands before anything moves
+    runtime_.ckd_finish();   // a save that a request left behind (an error, a cancel) lands before anything moves
     runtime_.cur = ids;
     // The conversation cache's keys are int32: one narrow view per request, so a parked entry or a checkpoint
     // is matched by one bulk compare over the slice instead of a per-token scan.

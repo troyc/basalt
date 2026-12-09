@@ -419,7 +419,10 @@ int Runtime::init_protocol() {
             }
             if (tk[0] == "PROMPT") {
                 const size_t n = tids.size();
-                const uint64_t handle = hold_prompt({std::move(tids), false, std::move(resolved_pins)});
+                HeldPrompt hp;
+                hp.ids = std::move(tids);
+                hp.pins = std::move(resolved_pins);
+                const uint64_t handle = hold_prompt(std::move(hp));
                 std::printf("PROMPT %llu %zu\n", (unsigned long long) handle, n);
                 std::fflush(stdout);
                 line_out.clear();

@@ -1520,22 +1520,22 @@ class Service:
         if spliced is not None:
             prompt_str, plain, cuts = self._splice_videos(prompt_str, plain, cuts, spliced)
         tail = self.dialect.nothink_lead + force if force and kwargs.get("enable_thinking", True) is False else ""
-        helper = PromptText(self.tok, prompt_str + tail, plain, tail, cuts=cuts,
-                            pin_chars=pin_chars, pin_tokens=pin_tokens)
+        helper = PromptText(self.tok, prompt_str + tail, plain, tail, cuts=cuts, pin_chars=pin_chars)
         ids = helper.ids()
+        img_offsets: list[int] | None = [] if (images and pin_chars) else None
         if images:
-            ids = self._expand_images(ids, [r for r in results if isinstance(r, int)])
+            ids = self._expand_images(ids, [r for r in results if isinstance(r, int)], out_offsets=img_offsets)
         if cache_prefix:
             resolved = []
             for t in pin_tokens:
                 if t >= len(ids):
                     raise ValueError(f"cache_prefix.tokens ({t}) must be less than prompt length ({len(ids)})")
                 resolved.append(t)
-            if pin_chars and not images and spliced is None:
-                resolved.extend(helper.resolved_pins())
-            elif pin_chars:
-                pre = [p for p in helper.resolved_pins() if 0 < p < len(ids)]
-                resolved.extend(pre)
+            if pin_chars:
+                for p in helper.resolved_pins():
+                    mapped = img_offsets[p] if img_offsets is not None and 0 <= p < len(img_offsets) else p
+                    if 0 < mapped < len(ids):
+                        resolved.append(mapped)
             if out_pins is not None:
                 out_pins[:] = sorted(set(resolved))
         return self._fit(ids, kwargs, max_new)
@@ -1592,13 +1592,15 @@ class Service:
             with self.images_lock:
                 self.images_waiting -= held
 
-    def _expand_images(self, ids: list[int], counts: list[int]) -> list[int]:
+    def _expand_images(self, ids: list[int], counts: list[int], out_offsets: list[int] | None = None) -> list[int]:
         """Each image's pad expanded to one per image token; a pad not after <|vision_start|> is message text."""
         pad = self.tok.encode(self.dialect.image_pad, parse_special=True)[0]
         start = self.tok.encode(self.dialect.image_start, parse_special=True)[0] if self.dialect.image_start else None
         literal = self.tok.encode(self.dialect.image_pad, parse_special=False)
         out, k = [], 0
         for j, t in enumerate(ids):
+            if out_offsets is not None:
+                out_offsets.append(len(out))
             if t == pad and (start is None or (j > 0 and ids[j - 1] == start)):
                 if k == len(counts):                    # more markers than images
                     _refuse_images("the prompt and its images do not match")
@@ -1608,6 +1610,8 @@ class Service:
                 out += literal
             else:
                 out.append(t)
+        if out_offsets is not None:
+            out_offsets.append(len(out))
         if k != len(counts):
             _refuse_images("the prompt and its images do not match")
         return out

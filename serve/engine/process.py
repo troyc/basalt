@@ -1897,7 +1897,9 @@ class ProcessEngine:
                         body = ids.text
                         self.proc.stdin.write(f"PROMPT {len(body.encode('utf-8'))}{ids.header_words()}\n{body}")
                     else:
-                        self.proc.stdin.write("PROMPTI" + (" img" if embeddings else "") + pins_key(pins) + " " +
+                        emb_s = str(embeddings) if embeddings else ""
+                        img_part = f" img emb={emb_s}" if emb_s and " " not in emb_s else (" img" if emb_s else "")
+                        self.proc.stdin.write("PROMPTI" + img_part + pins_key(pins) + " " +
                                               ",".join(str(int(t)) for t in ids) + "\n")
                     self.proc.stdin.flush()
             except (OSError, AttributeError):

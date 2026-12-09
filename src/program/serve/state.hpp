@@ -66,6 +66,8 @@ using Clock = std::chrono::steady_clock;
 using ImgKey = basalt::core::ConversationImageKey;
 using ConvCheckpoint = basalt::core::ConversationCheckpoint;
 
+inline constexpr int32_t kEmbeddingsMagic = 0x31455653;
+
 uint64_t fnv1a(const void* data, size_t n, uint64_t h = 1469598103934665603ull);
 std::string stage_text();
 void stall_report(std::FILE* f, uint64_t layers_during);
@@ -275,7 +277,7 @@ public:
     size_t check_pool{};
     uint64_t check_bytes{};
     uint64_t check_clock{};
-    bool cvec_cached{};
+    bool cvec_cached = true;
     std::optional<basalt::core::ConversationCache> conversations;
     basalt::core::PrefixPinCache pins{0};
     basalt::core::RefusalEpisodes parking_refusals;
@@ -314,8 +316,10 @@ public:
     // <n>` at once, even while a request runs; `PMATCH <handle>` then says what each idle slot holds of it.  Guarded by gent_mu.
     struct HeldPrompt {
         std::vector<int32_t> ids;
-        bool media = false;   ///< its pictures are placed by the request that reads it: a held conversation meets it only as an exact prefix
+        bool media = false;          ///< its pictures are placed by the request that reads it: a held conversation meets it only as an exact prefix
         std::vector<int64_t> pins;   ///< explicit cache-prefix token boundaries for this prompt
+        std::vector<ImgKey> imgs;    ///< image/video keys hashed from the embeddings file when `has_imgs` is true
+        bool has_imgs = false;       ///< true when `imgs` carries the prompt's exact image/video identities
     };
     std::map<uint64_t, HeldPrompt> prompts{};
     /// Prompts held at once at most: past it the oldest goes (a request that never freed its prompt). Every slot's request
@@ -327,10 +331,14 @@ public:
         int64_t match = 0;   ///< the tokens of the prompt the slot's conversation continues (another conversation sharing a head: 0)
         int64_t held = 0;    ///< the tokens it holds
     };
-    std::vector<SlotMeet> slot_meets(const std::vector<int32_t>& prompt, bool media) const;
+    std::vector<SlotMeet> slot_meets(const std::vector<int32_t>& prompt, bool media,
+                                     const std::vector<ImgKey>& imgs = {}, bool has_imgs = false) const;
+    /// Hashes each image/video record in `emb_path` against pad runs in `ids` (matching SessionRequest::prepare_image).
+    bool hash_embeddings_keys(const std::string& emb_path, const std::vector<int32_t>& ids,
+                              std::vector<ImgKey>& out) const;
     /// Holds a prompt and returns its handle.
     uint64_t hold_prompt(HeldPrompt&& p);
-    /// PROMPTI [img] <id,id,...>, from the input thread: held and answered.
+    /// PROMPTI [img] [emb=<path>] [pin=...] <id,id,...>, from the input thread: held and answered.
     void take_prompt_ids(const std::string& line);
     /// PMATCH <handle> | PFREE <handle>, from the main loop.
     void prompt_command(const std::string& line);
@@ -527,7 +535,7 @@ public:
         std::vector<std::vector<basalt::core::ConversationKv>> kv;
     };
     SlotHeld slot_held{};
-    std::vector<ImgKey> imgs_below(const std::vector<ImgKey>& all, int64_t L);
+    std::vector<ImgKey> imgs_below(const std::vector<ImgKey>& all, int64_t L) const;
     bool next_line(std::string& out);
     std::vector<int64_t> cur{};
     int next_line_within(std::string& out, int ms);

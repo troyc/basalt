@@ -34,8 +34,6 @@ namespace basalt::program::serve {
 
 namespace {
 
-constexpr int32_t kEmbeddingsMagic = 0x31455653;
-
 class SessionRuntime;
 
 /// A picture's (or a video group's) embedding rows, placed at prompt position `at`, and its grid.
