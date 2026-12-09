@@ -11,28 +11,21 @@ const std::vector<int32_t>* Runtime::idle_ids(int b) const {
     return bs[(size_t) b].cached && !bs[(size_t) b].ids.empty() ? &bs[(size_t) b].ids : nullptr;
 }
 
-std::vector<Runtime::SlotMeet> Runtime::slot_meets(const std::vector<int32_t>& prompt, bool media) const {
+std::vector<Runtime::SlotMeet> Runtime::slot_meets(const std::vector<int32_t>& prompt, bool media,
+                                                   const std::vector<ImgKey>& imgs, bool has_imgs,
+                                                   bool cvec) const {
     std::vector<SlotMeet> out(bs.size());
     const auto bytes = [this](int32_t id) { return token_bytes(id); };
     for (size_t b = 0; b < bs.size(); ++b) {
         const std::vector<int32_t>* h = idle_ids((int) b);
         if (h == nullptr) continue;
+        const bool solo0 = b == 0 && slot0_solo() && live_ok && !live.empty();
+        const auto& himgs = solo0 ? live_imgs : bs[b].imgs;
+        const auto& cks = solo0 ? checks : bs[b].checks;
+        const bool hcvec = solo0 ? cvec_cached : bs[b].cvec;
         out[b].held = (int64_t) h->size();
-        const int64_t n = (int64_t) prompt.size();
-        const int64_t shared = shared_start(prompt.data(), n, h->data(), (int64_t) h->size());
-        int64_t match = slot_cover(prompt.data(), n, h->data(), (int64_t) h->size(), shared,
-                                   !media && text_tokenizer_note.empty(), bytes);
-        // a checkpoint the prompt continues: the slot's canonical history, past the reply the model wrote in tokens
-        // the client never sends back (its thinking), so the ids part but the bytes of the reply do not.  Counted only
-        // inside what the slot's ids share, so a system prompt both conversations start with names neither.
-        const auto& cks = b == 0 && slot0_solo() && live_ok && !live.empty() ? checks : bs[b].checks;
-        for (const ConvCheckpoint& c : cks) {
-            const int64_t cl = (int64_t) c.ids.size();
-            if (cl > match && cl <= shared && cl < n &&
-                basalt::core::conversation_ids_equal(c.ids.data(), c.ids.size(), prompt.data()))
-                match = cl;
-        }
-        out[b].match = match;
+        out[b].match = slot_match_tokens(prompt, media, imgs, has_imgs, cvec, *h, himgs, cks, hcvec,
+                                         text_tokenizer_note.empty(), bytes);
     }
     return out;
 }
@@ -47,11 +40,30 @@ uint64_t Runtime::hold_prompt(HeldPrompt&& p) {
 
 void Runtime::take_prompt_ids(const std::string& cmd) {
     HeldPrompt p;
+    std::string emb_path;
     const char* at = cmd.c_str() + 7;
-    while (*at == ' ') ++at;
-    if (std::strncmp(at, "img", 3) == 0) {
-        p.media = true;
-        at += 3;
+    for (;;) {
+        while (*at == ' ') ++at;
+        if (std::strncmp(at, "img", 3) == 0 && (at[3] == ' ' || at[3] == '\0')) {
+            p.media = true;
+            at += 3;
+            continue;
+        }
+        if (std::strncmp(at, "emb=", 4) == 0) {
+            at += 4;
+            const char* end = at;
+            while (*end != '\0' && *end != ' ') ++end;
+            emb_path.assign(at, (size_t) (end - at));
+            p.media = true;
+            at = end;
+            continue;
+        }
+        if (std::strncmp(at, "cvec=", 5) == 0 && (at[5] == '0' || at[5] == '1') && (at[6] == ' ' || at[6] == '\0')) {
+            p.cvec = at[5] != '0';
+            at += 6;
+            continue;
+        }
+        break;
     }
     std::vector<int64_t> v;
     std::string pe;
@@ -61,6 +73,18 @@ void Runtime::take_prompt_ids(const std::string& cmd) {
         return;
     }
     p.ids.assign(v.begin(), v.end());
+    if (!emb_path.empty()) {
+        if (std::FILE* ef = basalt::platform::open_file_utf8(emb_path, "rb")) {
+            const EmbeddingsFileKind kind = detect_embeddings_kind(ef);
+            if (kind == EmbeddingsFileKind::evs1) {
+                p.has_imgs = hash_evs1_stream(ef, p.ids, o.image_pad_id, o.video_pad_id, p.imgs);
+            } else if (kind == EmbeddingsFileKind::svm1) {
+                // SVM1 manifests reference MediaCache handles owned by the command thread; resolve there in PMATCH.
+                p.emb_path = std::move(emb_path);
+            }
+            std::fclose(ef);
+        }
+    }
     const size_t n = p.ids.size();
     const uint64_t handle = hold_prompt(std::move(p));
     std::printf("PROMPT %llu %zu\n", (unsigned long long) handle, n);
@@ -85,8 +109,28 @@ void Runtime::prompt_command(const std::string& cmd) {
         }
         p = it->second;
     }
+    if (!p.has_imgs && !p.emb_path.empty()) {
+        if (std::FILE* ef = basalt::platform::open_file_utf8(p.emb_path, "rb")) {
+            if (detect_embeddings_kind(ef) == EmbeddingsFileKind::svm1 &&
+                resolve_svm1_stream(ef, p.ids, o.image_pad_id, o.video_pad_id,
+                                    [this](const std::string& h, int& nr, uint64_t& hash) {
+                                        return lookup_media_handle(h, nr, hash);
+                                    },
+                                    p.imgs)) {
+                p.has_imgs = true;
+                p.emb_path.clear();
+                std::lock_guard<std::mutex> lk(gent_mu);
+                if (const auto it = prompts.find(handle); it != prompts.end()) {
+                    it->second.imgs = p.imgs;
+                    it->second.has_imgs = true;
+                    it->second.emb_path.clear();
+                }
+            }
+            std::fclose(ef);
+        }
+    }
     std::string reply = "PMATCH " + std::to_string((unsigned long long) handle);
-    for (const SlotMeet& m : slot_meets(p.ids, p.media))
+    for (const SlotMeet& m : slot_meets(p.ids, p.media, p.imgs, p.has_imgs, p.cvec))
         reply += " " + std::to_string((long long) m.match) + ":" + std::to_string((long long) m.held);
     std::printf("%s\n", reply.c_str());
     std::fflush(stdout);

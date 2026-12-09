@@ -5,6 +5,7 @@
 #include "batch_plan.hpp"
 #include "console_stats.hpp"
 #include "decode_gaps.hpp"
+#include "media_identity.hpp"
 #include "basalt/core/checkpoint_transfer.hpp"
 #include "basalt/core/conversation_cache.hpp"
 #include "basalt/core/conversation_prefault.hpp"
@@ -67,7 +68,6 @@ using Clock = std::chrono::steady_clock;
 using ImgKey = basalt::core::ConversationImageKey;
 using ConvCheckpoint = basalt::core::ConversationCheckpoint;
 
-uint64_t fnv1a(const void* data, size_t n, uint64_t h = 1469598103934665603ull);
 std::string stage_text();
 void stall_report(std::FILE* f, uint64_t layers_during);
 /// The last look every abrupt exit runs through core::last_look (protocol.cpp): the recorder's bounded dump, `why`
@@ -181,6 +181,12 @@ public:
     virtual bool slot_copy_possible(int, int64_t) { return true; }
     virtual bool slot0_solo() const = 0;   // slot 0 of the batch windows is the solo session
     virtual void enc_command(const std::string& cmd) = 0;
+    /// Resolves an engine-owned media cache handle (from an SVM1 manifest) to its row count and content hash.
+    virtual bool lookup_media_handle(const std::string&, int& n_rows, uint64_t& hash) {
+        (void) n_rows;
+        (void) hash;
+        return false;
+    }
     virtual size_t spill_to_disk(bool at_exit, size_t limit) = 0;
     virtual bool park_idle_engine(std::string& e) = 0;
     virtual void kv_ceiling_note() {}   // a model with an elastic KV sends its ceiling again when it moves
@@ -301,7 +307,7 @@ public:
     size_t check_pool{};
     uint64_t check_bytes{};
     uint64_t check_clock{};
-    bool cvec_cached{};
+    bool cvec_cached = true;
     std::optional<basalt::core::ConversationCache> conversations;
     // Only the serve thread handles the live model and the recycle pool. The worker publishes storage in its job.
     std::shared_ptr<basalt::core::ConversationPrefault> park_prefault_;
@@ -360,7 +366,11 @@ public:
     // <n>` at once, even while a request runs; `PMATCH <handle>` then says what each idle slot holds of it.  Guarded by gent_mu.
     struct HeldPrompt {
         std::vector<int32_t> ids;
-        bool media = false;   ///< its pictures are placed by the request that reads it: a held conversation meets it only as an exact prefix
+        bool media = false;        ///< its pictures are placed by the request that reads it: a held conversation meets it only as an exact prefix
+        bool cvec = true;          ///< control vector setting requested for this prompt
+        std::string emb_path;      ///< SVM1 manifest path resolved on the command thread (empty once resolved or for EVS1)
+        std::vector<ImgKey> imgs;  ///< image/video keys resolved from the embeddings file when `has_imgs` is true
+        bool has_imgs = false;     ///< true when `imgs` carries the prompt's exact image/video identities
     };
     std::map<uint64_t, HeldPrompt> prompts{};
     /// Prompts held at once at most: past it the oldest goes (a request that never freed its prompt). Every slot's request
@@ -372,10 +382,12 @@ public:
         int64_t match = 0;   ///< the tokens of the prompt the slot's conversation continues (another conversation sharing a head: 0)
         int64_t held = 0;    ///< the tokens it holds
     };
-    std::vector<SlotMeet> slot_meets(const std::vector<int32_t>& prompt, bool media) const;
+    std::vector<SlotMeet> slot_meets(const std::vector<int32_t>& prompt, bool media,
+                                     const std::vector<ImgKey>& imgs = {}, bool has_imgs = false,
+                                     bool cvec = true) const;
     /// Holds a prompt and returns its handle.
     uint64_t hold_prompt(HeldPrompt&& p);
-    /// PROMPTI [img] <id,id,...>, from the input thread: held and answered.
+    /// PROMPTI [img] [emb=<path>] [cvec=0|1] <id,id,...>, from the input thread: held and answered.
     void take_prompt_ids(const std::string& line);
     /// PMATCH <handle> | PFREE <handle>, from the main loop.
     void prompt_command(const std::string& line);
@@ -585,7 +597,7 @@ public:
         std::vector<std::vector<basalt::core::ConversationKv>> kv;
     };
     SlotHeld slot_held{};
-    std::vector<ImgKey> imgs_below(const std::vector<ImgKey>& all, int64_t L);
+    std::vector<ImgKey> imgs_below(const std::vector<ImgKey>& all, int64_t L) const;
     bool next_line(std::string& out);
     std::vector<int64_t> cur{};
     int next_line_within(std::string& out, int ms);

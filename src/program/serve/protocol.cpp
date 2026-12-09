@@ -334,8 +334,8 @@ int Runtime::init_protocol() {
             buf.erase(0, n);
             return true;
         };
-        // PROMPT <nbytes> [plain=a:b,...] [cut=c,...] + nbytes of text: the same, held by handle and answered at once
-        // "PROMPT <handle> <n>" (or "PROMPT ERR <why>"); the main loop never sees it.  PROMPTI [img] <ids> likewise.
+        // PROMPT <nbytes> [plain=a:b,...] [cut=c,...] [cvec=0|1] + nbytes of text: the same, held by handle and answered at once
+        // "PROMPT <handle> <n>" (or "PROMPT ERR <why>"); the main loop never sees it.  PROMPTI [img] [emb=<path>] [cvec=0|1] <ids> likewise.
         // GENT/SGENT/BGENT <...> <max_new> [k=v ...] <nbytes> [plain=a:b,...] [cut=c,...] + nbytes of UTF-8: tokenize
         // here (`plain` byte spans are text; pre-tokenizing starts afresh at each `cut` byte offset) and hand the main
         // loop the matching GEN/SGEN/BGEN line, with "@<seq>" where the ids would be.  False: the input ends inside the
@@ -351,11 +351,13 @@ int Runtime::init_protocol() {
             long long nbytes = -1;
             std::string plain_text, cut_text;
             bool sp = true;   // sp=0: tokenize the payload as plain text (no special tokens; the raw-completion API)
+            bool cvec = true;
             for (size_t i = 1; i < tk.size(); ++i) {
                 if (i < lead) head += " " + tk[i];
                 else if (tk[i].rfind("plain=", 0) == 0) plain_text = tk[i].substr(6);
                 else if (tk[i].rfind("cut=", 0) == 0) cut_text = tk[i].substr(4);
                 else if (tk[i] == "sp=0") sp = false;
+                else if (tk[0] == "PROMPT" && (tk[i] == "cvec=0" || tk[i] == "cvec=1")) cvec = tk[i][5] != '0';
                 else if (tk[i].find('=') != std::string::npos) head += " " + tk[i];
                 else if (nbytes < 0) {
                     char* nb_end = nullptr;
@@ -400,7 +402,10 @@ int Runtime::init_protocol() {
             if (tids.empty()) { line_out = "ERR_GENT empty prompt"; return true; }
             if (tk[0] == "PROMPT") {
                 const size_t n = tids.size();
-                const uint64_t handle = hold_prompt({std::move(tids), false});
+                HeldPrompt hp;
+                hp.ids = std::move(tids);
+                hp.cvec = cvec;
+                const uint64_t handle = hold_prompt(std::move(hp));
                 std::printf("PROMPT %llu %zu\n", (unsigned long long) handle, n);
                 std::fflush(stdout);
                 line_out.clear();

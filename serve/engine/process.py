@@ -23,7 +23,8 @@ Protocol (one line each):
     afresh at each `cut` byte offset, an encoder's segment boundary) and answers like a GEN, with
     `PT <n> <max_new>` before the first PP line. `clip=1` cuts max_new to the room the context leaves after the prompt.
     The slot and batch forms are SGENT and BGENT; the server uses only GENT.
-  * held prompts (--batch): `PROMPT <nbytes> [plain=a:b,...] [cut=c,...]` + text (the engine tokenizes) or `PROMPTI [img] <ids>` ->
+  * held prompts (--batch): `PROMPT <nbytes> [plain=a:b,...] [cut=c,...] [cvec=0|1]` + text (the engine tokenizes) or
+    `PROMPTI [img [emb=<path>]] [cvec=0|1] <ids>` ->
     `PROMPT <handle> <n>` at once, even while a request runs (or `PROMPT ERR <why>`). `PMATCH <handle>` -> `PMATCH
     <handle> <match>:<held> ...`, one pair per slot: the tokens of the prompt the slot's idle conversation continues
     (its reply the client sent back, cut into other pieces, still counts; another conversation sharing a head does not)
@@ -1543,7 +1544,8 @@ class ProcessEngine:
         self.progress = None
         self._reset_read()
         self._reset_windows()
-        handle, n = self._hold_prompt(ids, embeddings)
+        cvec = self.projection_key(sampling or {})
+        handle, n = self._hold_prompt(ids, embeddings, cvec=cvec) if cvec else self._hold_prompt(ids, embeddings)
         held = {"handle": handle, "gen": self.gen}      # the prompt on this engine process (a restart loses it)
         try:
             if isinstance(ids, PromptText):     # counted: an over-long prompt is refused here, before the stream starts
@@ -1568,10 +1570,12 @@ class ProcessEngine:
         meet, epoch = [], []          # per slot: the tokens of the prompt it covers, and the slot's epoch when it said so
         handle = held["handle"]
 
+        cvec = self.projection_key(sampling or {})
+
         def attach(match: bool = True) -> None:       # the control lines are held: the prompt on this engine, and what its slots cover of it
             nonlocal handle, meet, epoch
             if held["gen"] != self.gen:             # the engine restarted while this request waited: hold it again
-                handle, _ = self._hold_prompt(ids, embeddings)
+                handle, _ = self._hold_prompt(ids, embeddings, cvec=cvec) if cvec else self._hold_prompt(ids, embeddings)
                 held.update(handle=handle, gen=self.gen)
                 meet, epoch = [], []
             if match and (not meet or epoch != self.slot_epoch):
@@ -1838,7 +1842,7 @@ class ProcessEngine:
                                 # the engine holds a bounded number of prompts and newer requests' may have pushed this
                                 # one out while it waited: it is held again before the request asks again
                                 self._send(f"PFREE {handle}")
-                                handle, _ = self._hold_prompt(ids, embeddings)
+                                handle, _ = self._hold_prompt(ids, embeddings, cvec=cvec) if cvec else self._hold_prompt(ids, embeddings)
                                 held["handle"] = handle
                             continue
                         self._note_first_reused(first, last0)
@@ -2000,7 +2004,7 @@ class ProcessEngine:
         self._hold(slot, run_size + len(gen) - 1 if gen else 0, cancelled=cancelled)
         self.slot_used[slot] = time.time()
 
-    def _hold_prompt(self, ids, embeddings):
+    def _hold_prompt(self, ids, embeddings, *, cvec: str = ""):
         """Hand the engine the prompt once: its text to tokenize, or its ids (a picture's request, a continued one).
         The engine answers at once, whatever it is doing. Returns (handle, tokens)."""
         with self.prompt_lock:                  # the answers come in the order the prompts were sent
@@ -2009,9 +2013,11 @@ class ProcessEngine:
                     q, gen, proc = self.prompt_q, self.gen, self.proc
                     if isinstance(ids, PromptText):
                         body = ids.text
-                        self.proc.stdin.write(f"PROMPT {len(body.encode('utf-8'))}{ids.header_words()}\n{body}")
+                        self.proc.stdin.write(f"PROMPT {len(body.encode('utf-8'))}{ids.header_words()}{cvec}\n{body}")
                     else:
-                        self.proc.stdin.write("PROMPTI" + (" img" if embeddings else "") + " " +
+                        emb_s = str(embeddings) if embeddings else ""
+                        img_part = f" img emb={emb_s}" if emb_s and " " not in emb_s else (" img" if emb_s else "")
+                        self.proc.stdin.write("PROMPTI" + img_part + cvec + " " +
                                               ",".join(str(int(t)) for t in ids) + "\n")
                     self.proc.stdin.flush()
             except (OSError, AttributeError):
