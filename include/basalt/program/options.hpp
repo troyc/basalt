@@ -187,12 +187,13 @@ struct CommonOptions {
     /// --serve: a prompt read from token 0 is also checkpointed at its first turn boundary - the end of the system
     /// prompt, which every chat of the same client shares - when that is at least N tokens (0 = never)
     int64_t prompt_cache_root = 2048;
-    /// --serve: explicit prefix pins kept in host RAM (KV + running state, LRU). Default 16, growing to at least
-    /// twice the batch slot count when not set explicitly; 0 turns explicit prefix pinning off.
+    /// --serve: explicit prefix pins kept in host RAM (KV + running state, LRU), once --prompt-cache-pins-mib gives
+    /// them RAM. Default 16, growing to at least twice the batch slot count when not set explicitly; 0 turns explicit
+    /// prefix pinning off.
     int prompt_cache_pins = 16;
     bool prompt_cache_pins_given = false;
-    /// --serve: host RAM budget, in MiB, for explicit prefix pins (0 turns explicit prefix pinning off).
-    int64_t prompt_cache_pins_mib = 4096;
+    /// --serve: host RAM budget, in MiB, for explicit prefix pins; 0, the default, keeps explicit prefix pinning off.
+    int64_t prompt_cache_pins_mib = 0;
     int resolved_prompt_cache_pins() const {
         if (prompt_cache <= 0 || prompt_cache_pins_mib <= 0) return 0;
         if (prompt_cache_pins_given) return prompt_cache_pins;
