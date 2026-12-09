@@ -75,9 +75,10 @@ public:
         pending_pins_.resize(sessions_.size());
         if (o.conversation_cache_mib > 0 && o.conversation_cache_eviction == CommonOptions::ConversationEviction::Value)
             basalt::log::info("basalt serve", "conversation cache: value eviction, the least expected prefill saved per MiB leaves first");
-        // Parked conversations are the one host region here nothing else pins, so left alone the OS compresses them
-        // and every restore is paid for in major faults.
+        // Parked conversations and pinned prefixes are the host K/V here nothing else pins, so left alone the OS
+        // compresses them and every restore is paid for in major faults.
         conversations->enable_default_lock();
+        pins.enable_default_lock();
         if (o.conversation_cache_disk_mib > 0) {
             const auto t0 = Clock::now();
             std::string text = "basalt conversation state " + model_.desc().arch + " vision_in_engine " + (o.vision_in_engine ? "1" : "0");
@@ -1546,9 +1547,10 @@ public:
                               (long long) pos, (double) bytes / 1048576.0, pins.budget() >> 20);
             return;
         }
-        basalt::log::info("basalt serve", "prefix pin: saved %lld tokens (%.1f MiB; pins=%zu/%zu, %.1f/%zu MiB)",
-                          (long long) pos, (double) bytes / 1048576.0, pins.size(), pins.capacity(),
-                          (double) pins.bytes() / 1048576.0, pins.budget() >> 20);
+        basalt::log::info("basalt serve", "prefix pin: saved %lld tokens (%.1f MiB; pins=%zu/%zu, %.1f/%zu MiB, "
+                          "%zu MiB page-locked)", (long long) pos, (double) bytes / 1048576.0, pins.size(),
+                          pins.capacity(), (double) pins.bytes() / 1048576.0, pins.budget() >> 20,
+                          pins.locked_bytes() >> 20);
     }
 
     basalt::model::ModelSession& session() { return *sessions_[(size_t) active_]; }

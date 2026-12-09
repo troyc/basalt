@@ -12,6 +12,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <type_traits>
+#include <utility>
 #include <vector>
 
 namespace basalt::core {
@@ -51,6 +53,9 @@ struct PinnedPrefix {
         return n;
     }
 };
+// A pin's page locks are kept by the address of its buffers, which a move of the cache's vector must carry along.
+static_assert(std::is_nothrow_move_constructible_v<PinnedPrefix> && std::is_nothrow_move_assignable_v<PinnedPrefix>,
+              "PinnedPrefix must move without copying its buffers");
 
 class PrefixPinCache {
 public:
@@ -71,6 +76,16 @@ public:
     size_t hits() const { return hits_; }
 
     bool can_fit(size_t need) const { return enabled() && need <= max_bytes_; }
+
+    /// Page-locks each pin's running state and K/V for as long as it stays cached (LockedHostRanges), up to
+    /// `cap_of()` bytes at once, read at every put: a restore then copies from RAM the OS has not taken back.
+    template <class CapOf>
+    void set_lock(const HostRangeLock* rl, CapOf&& cap_of) { locks_.set(rl, std::forward<CapOf>(cap_of)); }
+    /// `set_lock` with the OS page lock and the parked tier's ceiling (ConversationCache::enable_default_lock): the
+    /// pins' own budget, less whatever `platform::ram_budget()` will not spare at that put.  Nothing unless pinning is on.
+    void enable_default_lock();
+    /// The bytes of pins page-locked now.
+    size_t locked_bytes() const { return locks_.locked(); }
 
     /// Evicts least recently used pins until one more entry of `need` bytes fits within count and byte limits.
     bool make_room(size_t need) {
@@ -148,6 +163,7 @@ public:
     /// Removes the pin at `index` (e.g. after a restore failure so it cannot hide other cache tiers).
     bool erase(size_t index) {
         if (index >= entries_.size()) return false;
+        lock(entries_[index], false);
         bytes_ -= entries_[index].bytes();
         entries_.erase(entries_.begin() + (std::ptrdiff_t) index);
         return true;
@@ -168,6 +184,7 @@ public:
         pin.used = ++clock_;
         bytes_ += n;
         entries_.push_back(std::move(pin));
+        lock(entries_.back(), true);
         return true;
     }
 
@@ -185,17 +202,30 @@ public:
     /// Drops every pin and returns the bytes freed.
     size_t clear() {
         const size_t freed = bytes_;
+        for (const PinnedPrefix& e : entries_) lock(e, false);
         entries_.clear();
         bytes_ = 0;
         return freed;
     }
 
 private:
+    /// Page-locks a pin's running state and K/V, or hands back exactly what it had locked (as lock_image does for
+    /// a parked conversation).
+    void lock(const PinnedPrefix& e, bool on) {
+        const auto each = [&e](auto&& fn) {
+            if (!e.state.empty()) fn(e.state.data(), e.state.size());
+            LockedHostRanges::each_kv_range(e.kv, fn);
+        };
+        if (on) locks_.lock(each);
+        else locks_.unlock(each);
+    }
+
     void evict_lru() {
         if (entries_.empty()) return;
         size_t victim = 0;
         for (size_t i = 1; i < entries_.size(); ++i)
             if (entries_[i].used < entries_[victim].used) victim = i;
+        lock(entries_[victim], false);
         bytes_ -= entries_[victim].bytes();
         entries_.erase(entries_.begin() + (std::ptrdiff_t) victim);
         ++evictions_;
@@ -208,6 +238,7 @@ private:
     size_t hits_ = 0;
     uint64_t clock_ = 0;
     std::vector<PinnedPrefix> entries_;
+    LockedHostRanges locks_;   // keeps the pins out of the OS's reach while they stay cached
 };
 
 }  // namespace basalt::core

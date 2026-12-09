@@ -2,6 +2,7 @@
 #include "basalt/core/prefix_pin_cache.hpp"
 
 #include <cstdio>
+#include <map>
 #include <type_traits>
 #include <vector>
 
@@ -9,6 +10,7 @@ namespace {
 
 using basalt::core::ConversationImageKey;
 using basalt::core::ConversationKv;
+using basalt::core::HostRangeLock;
 using basalt::core::PinnedPrefix;
 using basalt::core::PrefixPinCache;
 
@@ -27,6 +29,23 @@ PinnedPrefix make_pin(std::vector<int32_t> ids, size_t kv_bytes = 1024, bool cve
     p.kv.push_back(std::move(layer));
     return p;
 }
+
+// A page lock that grants what it is asked and remembers each range, so an unlock that does not hand back exactly
+// what one range locked is caught.
+std::map<const void*, size_t> g_held;
+bool g_bad_unlock = false;
+size_t fake_lock(const void* p, size_t bytes) { g_held[p] = bytes; return bytes; }
+void fake_unlock(const void* p, size_t bytes) {
+    const auto it = g_held.find(p);
+    if (it == g_held.end() || it->second != bytes) g_bad_unlock = true;
+    else g_held.erase(it);
+}
+size_t held() {
+    size_t n = 0;
+    for (const auto& [p, bytes] : g_held) n += bytes;
+    return n;
+}
+const HostRangeLock kFakeLock = {fake_lock, fake_unlock};
 
 bool check(bool cond, const char* msg) {
     if (!cond) {
@@ -179,6 +198,46 @@ int run_prefix_pin_cache_test() {
         if (!check(!budgeted.put(make_pin({9, 9}, one_pin * 4)), "oversized pin refused")) return 1;
         if (!check(budgeted.size() == 2 && budgeted.has({1, 1}, {}, true) && budgeted.has({3, 3}, {}, true),
                    "existing pins preserved when oversized pin refused")) return 1;
+    }
+
+    // 9. Page lock: each pin's running state and K/V lock on put and come back exactly on eviction, erase and clear,
+    //    through the moves of a growing cache
+    {
+        g_held.clear();
+        g_bad_unlock = false;
+        const size_t per_pin = 64 + 4096;   // make_pin's running state and its one K/V buffer
+        PrefixPinCache cache(8);
+        if (!check(cache.locked_bytes() == 0, "nothing locked without a lock")) return 1;
+        cache.set_lock(&kFakeLock, [] { return size_t(1) << 30; });
+        for (int32_t i = 1; i <= 8; ++i) cache.put(make_pin({i, i}, 4096));
+        if (!check(cache.locked_bytes() == 8 * per_pin && held() == 8 * per_pin, "every pin is locked")) return 1;
+        cache.put(make_pin({9, 9}, 4096));   // the least recently used pin leaves
+        if (!check(cache.locked_bytes() == 8 * per_pin && held() == 8 * per_pin && !g_bad_unlock,
+                   "an evicted pin hands back its lock")) return 1;
+        if (!check(cache.erase(0) && cache.locked_bytes() == 7 * per_pin && held() == 7 * per_pin && !g_bad_unlock,
+                   "an erased pin hands back its lock")) return 1;
+        cache.clear();
+        if (!check(cache.locked_bytes() == 0 && g_held.empty() && !g_bad_unlock,
+                   "clear hands back every lock at the address it was taken")) return 1;
+    }
+
+    // 10. Page lock ceiling: what it leaves no room for stays ordinary memory and asks for no unlock
+    {
+        g_held.clear();
+        g_bad_unlock = false;
+        const size_t per_pin = 64 + 4096;
+        size_t cap = per_pin + 100;
+        PrefixPinCache cache(4);
+        cache.set_lock(&kFakeLock, [&cap] { return cap; });
+        cache.put(make_pin({1, 1}, 4096));
+        cache.put(make_pin({2, 2}, 4096));
+        if (!check(cache.locked_bytes() == cap && held() == cap, "the ceiling bounds the locked bytes")) return 1;
+        cap = 0;
+        cache.put(make_pin({3, 3}, 4096));
+        if (!check(cache.locked_bytes() == per_pin + 100, "a ceiling of nothing locks nothing more")) return 1;
+        cache.clear();
+        if (!check(cache.locked_bytes() == 0 && g_held.empty() && !g_bad_unlock,
+                   "a partly locked and an unlocked pin hand back only what they locked")) return 1;
     }
 
     std::printf("prefix_pin_cache_test: OK\n");

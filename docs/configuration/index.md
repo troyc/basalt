@@ -191,7 +191,7 @@ Unless `relaxed-drafting` is on, output is exactly plain decoding's.
 | `prompt-cache-every` | engine | tokens | 16384 (`0` = off) | Flash-Next only. Also checkpoint every N freshly read tokens (RAM only). |
 | `prompt-cache-root` | engine | tokens | 2048 (`0` = never) | Checkpoint the end of the system prompt when it is at least this long. |
 | `prompt-cache-pins` | engine | integer | `max(16, 2 * slots)` (`0` = off) | Explicit `cache_prefix` pins kept in host RAM (KV + running state, LRU). Concurrent slots share one pin non-destructively. |
-| `prompt-cache-pins-mib` | engine | MiB | 4096 (`0` = off) | Host RAM budget for explicit `cache_prefix` pins (ordinary heap memory; evicts LRU pins without shedding parked conversations). |
+| `prompt-cache-pins-mib` | engine | MiB | 4096 (`0` = off) | Host RAM budget for explicit `cache_prefix` pins. Past it the least recently used pin leaves, never a parked conversation. Pins are [page-locked](../running.md#parked-conversations-hold-their-ram) up to it, as parked conversations are. |
 | `turn-token` | engine | token id | 248045 | The token that opens a chat turn; checkpoints go at the last one. |
 | `tail-role-token` | engine | token id | -1 (off) | A short trailing turn that opens with this token keeps the checkpoint in front of it. |
 | `conversation-cache-mib` | engine | MiB | 0 (off) | RAM budget for parked conversations, not counting the idle slots' own (below), held page-locked while they stay parked. |

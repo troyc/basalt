@@ -307,6 +307,59 @@ struct ConversationKv {
     }
 };
 
+/// Host ranges page-locked through a `HostRangeLock` while their owner keeps them, up to a ceiling read at each lock.
+/// What the OS refuses, or what the ceiling leaves no room for, stays ordinary memory, and exactly the bytes a range
+/// had locked are handed back.  The bookkeeping of every cache that holds K/V in host RAM between restores: without
+/// it the OS compresses that RAM to swap and each restore pays it back in major faults.
+class LockedHostRanges {
+public:
+    /// `rl` locks; `cap_of` is the most bytes held locked at once, read again at every lock().  Without `rl` nothing is.
+    void set(const HostRangeLock* rl, std::function<size_t()> cap_of) { rl_ = rl; cap_of_ = std::move(cap_of); }
+    size_t locked() const { return locked_; }
+    /// Locks the ranges `each` names (it calls its argument with each range's start and length) while the ceiling,
+    /// read once for the call, has room.
+    template <class Each>
+    void lock(Each&& each) {
+        if (rl_ == nullptr) return;
+        const size_t cap = cap_of_ ? cap_of_() : 0;   // what may be held locked, as the machine stands
+        each([&](const void* p, size_t n) {
+            if (locked_ >= cap) return;
+            const size_t ask = std::min(n, cap - locked_);
+            const size_t got = rl_->lock(p, ask);
+            if (got == 0) return;
+            ranges_[p] = got;
+            locked_ += got;
+        });
+    }
+    /// Hands back what the ranges `each` names had locked; a range that locked nothing asks for no unlock.
+    template <class Each>
+    void unlock(Each&& each) {
+        if (rl_ == nullptr) return;
+        each([&](const void* p, size_t) {
+            const auto it = ranges_.find(p);
+            if (it == ranges_.end()) return;
+            rl_->unlock(p, it->second);
+            locked_ = locked_ > it->second ? locked_ - it->second : 0;
+            ranges_.erase(it);
+        });
+    }
+    /// Every range of a K/V image's layers, segment by segment: the buffers a restore copies back into the device.
+    template <class Fn>
+    static void each_kv_range(const std::vector<ConversationKv>& kv, Fn&& fn) {
+        auto one = [&fn](const ConversationBuffer& b) {
+            if (b.empty()) return;
+            b.visit(0, b.size(), [&](const uint8_t* p, size_t n, size_t) { fn(p, n); return true; });
+        };
+        for (const auto& l : kv) { one(l.k); one(l.v); one(l.k_scale); one(l.v_scale); one(l.pooled); }
+    }
+
+private:
+    const HostRangeLock* rl_ = nullptr;
+    std::function<size_t()> cap_of_;
+    size_t locked_ = 0;
+    std::map<const void*, size_t> ranges_;   // what is locked now, by range start: what to hand back
+};
+
 struct ConversationKvReuse {
     std::vector<ConversationKv> kv;
     // Original image extent for validation, and the earliest subsequent rewrite.
@@ -520,16 +573,16 @@ public:
     /// locked, and a range the OS refuses stays ordinary memory, so a box that cannot afford the lock behaves as it
     /// did.  A ceiling fixed at construction is fixed at the machine's most crowded instant - an engine starting
     /// beside the one it replaces - so a served cache wants `cap_of`, not a number.
-    void set_lock(const HostRangeLock* rl, size_t cap) { cap_of_ = [cap] { return cap; }; range_lock_ = rl; }
+    void set_lock(const HostRangeLock* rl, size_t cap) { locks_.set(rl, [cap] { return cap; }); }
     /// The same with a callable ceiling, so a numeric `cap` and a lambda pick the right one without a cast.
     template <class CapOf, class = std::enable_if_t<std::is_invocable_r_v<size_t, CapOf>>>
-    void set_lock(const HostRangeLock* rl, CapOf&& cap_of) { cap_of_ = std::forward<CapOf>(cap_of); range_lock_ = rl; }
+    void set_lock(const HostRangeLock* rl, CapOf&& cap_of) { locks_.set(rl, std::forward<CapOf>(cap_of)); }
     /// `set_lock` with the OS page lock and the ceiling every serving cache wants, read at each park: the tier's own
     /// size, less whatever `platform::ram_budget()` will not spare right now.  Both places that build a cache for a
     /// served model call this, so the policy is in one spot.  Nothing happens unless the cache is enabled.
     void enable_default_lock();
     /// The bytes of parked K/V page-locked now.
-    size_t locked_bytes() const { return locked_; }
+    size_t locked_bytes() const { return locks_.locked(); }
 
     // Retain only the restored K/V buffers, not duplicate running checkpoints.
     // This optimization never evicts a parked conversation to make itself fit.
@@ -789,41 +842,17 @@ private:
     std::shared_ptr<std::atomic<size_t>> prefault_reserved_;
     /// Every K/V range of an image, segment by segment: the buffers a restore copies back into the device.
     template <class Fn>
-    static void each_kv_range(const SavedConversation& e, Fn fn) {
-        auto layers = [&fn](const std::vector<ConversationKv>& kv) {
-            auto one = [&fn](const ConversationBuffer& b) {
-                if (b.empty()) return;
-                b.visit(0, b.size(), [&](const uint8_t* p, size_t n, size_t) { fn(p, n); return true; });
-            };
-            for (const auto& l : kv) { one(l.k); one(l.v); one(l.k_scale); one(l.v_scale); one(l.pooled); }
-        };
-        layers(e.kv);
-        for (const auto& stage : e.stage_images) layers(stage.kv);
+    static void each_kv_range(const SavedConversation& e, Fn&& fn) {
+        LockedHostRanges::each_kv_range(e.kv, fn);
+        for (const auto& stage : e.stage_images) LockedHostRanges::each_kv_range(stage.kv, fn);
     }
     /// Page-locks an image's K/V, up to `lock_cap_` in total across the parked set, or releases exactly the bytes
     /// that image had locked.  What the OS refuses, or what the cap leaves no room for, stays ordinary memory: the
     /// image is parked the same either way, only slower to bring back - and releasing it asks for no unlock at all.
     void lock_image(const SavedConversation& e, bool on) {
-        if (range_lock_ == nullptr) return;
-        if (on) {
-            const size_t cap = cap_of_ ? cap_of_() : 0;   // what the tier may hold locked, as the machine stands
-            each_kv_range(e, [&](const void* p, size_t n) {
-                if (locked_ >= cap) return;
-                const size_t ask = std::min(n, cap - locked_);
-                const size_t got = range_lock_->lock(p, ask);
-                if (got == 0) return;
-                locked_ranges_[p] = got;
-                locked_ += got;
-            });
-            return;
-        }
-        each_kv_range(e, [&](const void* p, size_t) {
-            const auto it = locked_ranges_.find(p);
-            if (it == locked_ranges_.end()) return;
-            range_lock_->unlock(p, it->second);
-            locked_ = locked_ > it->second ? locked_ - it->second : 0;
-            locked_ranges_.erase(it);
-        });
+        const auto each = [&e](auto&& fn) { each_kv_range(e, fn); };
+        if (on) locks_.lock(each);
+        else locks_.unlock(each);
     }
     // the bookkeeping of an entry that has left `entries_`: its lock goes with it, whether the image goes back to a
     // session (take), to the tier below (a spill) or to the allocator (an eviction)
@@ -872,10 +901,7 @@ private:
     }
     size_t budget_ = 0, slots_ = 0, bytes_ = 0, evictions_ = 0, superseded_ = 0;
     size_t slot_bytes_ = 0, slot_count_ = 0;
-    const HostRangeLock* range_lock_ = nullptr;   // parks K/V out of the OS's reach while it stays parked
-    std::function<size_t()> cap_of_;              // the most bytes held locked at once, read at each park
-    size_t locked_ = 0;
-    std::map<const void*, size_t> locked_ranges_;   // what is locked now, by range start: what to hand back
+    LockedHostRanges locks_;   // parks K/V out of the OS's reach while it stays parked
     bool value_eviction_ = false;
     std::deque<SavedConversation> entries_; // oldest first; the value policy removes budgeted entries by score
     bool spill_ = false;
